@@ -32,6 +32,7 @@ fn opts(home: &str) -> Options {
         control_socket: true,
         routing: Some(common::routing()),
         seeding_policy: None,
+        inventory: None,
         isolated: true,
         repositories: None,
     }

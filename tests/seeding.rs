@@ -90,6 +90,7 @@ fn start(home: &Path, seeding_policy: Option<DefaultSeedingPolicy>) -> Embedded 
             control_socket: true,
             routing: Some(common::routing_with(Some(Arc::new(Refusing)))),
             seeding_policy,
+            inventory: None,
             isolated: false,
             repositories: None,
         },

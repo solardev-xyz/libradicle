@@ -35,6 +35,7 @@ fn start(home: &Path) -> Result<Embedded, Error> {
         control_socket: true,
         routing: Some(common::routing()),
         seeding_policy: None,
+        inventory: None,
         isolated: false,
         repositories: None,
     })

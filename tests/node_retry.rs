@@ -55,6 +55,7 @@ fn start_with(home: &str, control_socket: bool) -> Embedded {
             control_socket,
             routing: Some(common::routing()),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },

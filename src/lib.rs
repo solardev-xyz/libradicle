@@ -93,6 +93,23 @@ pub struct Options {
     /// itself. Design 0008's service does the latter: its home is its own,
     /// and no CLI or remote helper runs on it.
     pub seeding_policy: Option<radicle::node::config::DefaultSeedingPolicy>,
+    /// Whether the node announces the repositories it seeds, set in memory
+    /// over the profile's `config.json` `node.inventory`, as
+    /// [`Options::seeding_policy`] is: `config.json` is never written, and
+    /// the override reaches this node and this `Embedded`'s own reads alone.
+    /// `None` leaves the profile's as it is, which, unless `config.json`
+    /// says otherwise, is heartwood's default, `Announce`, as Radicle does.
+    ///
+    /// Under `InventoryMode::None` ("Don't announce what I seed"), whether
+    /// forced here or from `config.json`, the node sends an empty signed
+    /// inventory, a subscription filter that matches every repository, no
+    /// refs announcement after a fetch, and no other node's announcement
+    /// (heartwood's `InventoryMode`). It still announces the refs of this
+    /// crate's own writes (issues, patches, imports), which name the
+    /// repository written to. It also never relays, whatever `config.json`
+    /// says: its `relay` is forced to `Never` in memory too, a second
+    /// safeguard, though heartwood's mode relays nothing already.
+    pub inventory: Option<radicle::node::config::InventoryMode>,
     /// Whether the node reaches no one, whatever `config.json` and `routing`
     /// say (freedom-core design 0008, R-12 part 3):
     /// - its peer set is static, with no `connect` peers, so it takes no
@@ -1131,6 +1148,16 @@ impl Embedded {
             config.seeding_policy = policy;
             profile.config.node.seeding_policy = policy;
         }
+        if let Some(inventory) = opts.inventory {
+            config.inventory = inventory;
+            profile.config.node.inventory = inventory;
+        }
+        // The mode the node runs with, forced or `config.json`'s: under
+        // `None`, no relay either.
+        if !config.inventory.is_announce() {
+            config.relay = radicle::node::config::Relay::Never;
+            profile.config.node.relay = radicle::node::config::Relay::Never;
+        }
         let runtime = Runtime::init(
             profile.home.clone(),
             config,
@@ -1432,6 +1459,12 @@ impl Embedded {
     /// sent. With [`Error::NodeBusy`], it wasn't. Every other failure, the
     /// node's or the wait's, is [`Error::Announce`]: whatever its caller
     /// committed before stands, and [`Error::is_announce`] says so.
+    ///
+    /// The namespace announced is the node's own, the profile's DID, which
+    /// is the node's key with or without a host key. Under
+    /// [`Options::inventory`]'s `None`, heartwood announces the refs of that
+    /// namespace alone, and drops any other: another namespace here would
+    /// leave the node's own writes unannounced.
     fn announce_refs(&self, rid: RepoId, within: Duration) -> Result<(), Error> {
         let namespace = *self.profile.did();
         let answer = self.waits.call(
@@ -4193,6 +4226,7 @@ mod tests {
                 gate: super::hermetic::wrapping(gate.clone()),
             }),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         };
@@ -4498,5 +4532,339 @@ mod tests {
             .result()
             .expect("the home is let go of");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The inventory mode and relay of a node started with `inventory` on a
+    /// fresh home under /tmp whose `config.json`'s node has `node` added, as
+    /// `config.json` names them: the profile's, which this `Embedded`'s own
+    /// reads use, then the running node's, as it answers over its control
+    /// socket. `config.json` is left as it was written.
+    fn inventory_and_relay(
+        name: &str,
+        node: &str,
+        inventory: Option<radicle::node::config::InventoryMode>,
+    ) -> [(String, String); 2] {
+        let home =
+            std::path::Path::new("/tmp").join(format!("radunit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let written = format!(
+            r#"{{"preferredSeeds":[],"node":{{"alias":"unit","network":"test","connect":[],"peers":{{"type":"static"}}{node}}}}}"#
+        );
+        std::fs::write(home.join("config.json"), &written).unwrap();
+        let opts = super::Options {
+            home: home.clone(),
+            alias: "unit".into(),
+            listen: vec![],
+            control_socket: true,
+            routing: Some(super::Routing {
+                proxy: None,
+                onion: radicle::node::config::AddressConfig::Drop,
+                gate: super::hermetic::gate(),
+            }),
+            seeding_policy: None,
+            inventory,
+            isolated: false,
+            repositories: None,
+        };
+        super::hermetic::check(
+            &opts.home,
+            opts.isolated,
+            &opts.listen,
+            Some((None, &radicle::node::config::AddressConfig::Drop)),
+        );
+        let mut bytes = vec![9u8; 32];
+        let key = super::HostKey::from_bytes(&mut bytes).expect("32 bytes");
+        let node = super::Embedded::start_with_key(opts, key).expect("start");
+        let named = |config: &radicle::node::config::Config| {
+            (
+                serde_json::to_value(config.inventory).unwrap().to_string(),
+                serde_json::to_value(config.relay).unwrap().to_string(),
+            )
+        };
+        let profile = named(&node.profile.config.node);
+        let running = named(
+            &radicle::node::Handle::config(&radicle::node::Node::new(
+                home.join("node/control.sock"),
+            ))
+            .expect("the node answers"),
+        );
+        node.shutdown().expect("clean shutdown");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.json")).unwrap(),
+            written
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        [profile, running]
+    }
+
+    #[test]
+    // Radicle I2: `Options::inventory` is forced in memory over
+    // `config.json`, in the node's config and in the profile's, as
+    // `seeding_policy` is; under `None`, whether forced or `config.json`'s,
+    // so is `relay: never`. With no option, the node announces, as Radicle
+    // does, and relays as `config.json` says.
+    fn the_inventory_option_reaches_the_node_and_the_profile() {
+        use radicle::node::config::InventoryMode;
+
+        let both = |inventory: &str, relay: &str| {
+            let one = (format!("\"{inventory}\""), format!("\"{relay}\""));
+            [one.clone(), one]
+        };
+        let always = r#","relay":"always""#;
+        let none_always = r#","relay":"always","inventory":"none""#;
+
+        // The default is unchanged.
+        assert_eq!(
+            inventory_and_relay("inv-default", "", None),
+            both("announce", "auto")
+        );
+        assert_eq!(
+            inventory_and_relay("inv-always", always, None),
+            both("announce", "always")
+        );
+        // Forced.
+        assert_eq!(
+            inventory_and_relay("inv-none", always, Some(InventoryMode::None)),
+            both("none", "never")
+        );
+        assert_eq!(
+            inventory_and_relay("inv-announce", always, Some(InventoryMode::Announce)),
+            both("announce", "always")
+        );
+        // `config.json`'s `none`: no relay either, unless forced over.
+        assert_eq!(
+            inventory_and_relay("inv-json-none", none_always, None),
+            both("none", "never")
+        );
+        assert_eq!(
+            inventory_and_relay(
+                "inv-json-announce",
+                none_always,
+                Some(InventoryMode::Announce)
+            ),
+            both("announce", "always")
+        );
+    }
+
+    /// What a watching node hears from a seed started with `inventory`.
+    #[derive(Debug)]
+    struct Heard {
+        /// Every inventory the seed announced to the watcher, until the
+        /// refs announcement of the seed's own write.
+        inventories: Vec<Vec<radicle::prelude::RepoId>>,
+        /// Whether the watcher's routing table had the seed for the
+        /// repository once it had handled the seed's first inventory.
+        routed: bool,
+        /// Whether the refs announcement of the seed's own write, an issue,
+        /// reached the watcher, naming the seed's new signed refs in its own
+        /// namespace.
+        own_refs: bool,
+        rid: radicle::prelude::RepoId,
+    }
+
+    /// Two nodes of fresh homes under /tmp, on loopback: a seed, started
+    /// with `inventory`, of a public repository that another key published
+    /// (imported into its storage before it starts, so that no refs of its
+    /// own name it), and a watcher that seeds every repository, whose one
+    /// seed book entry is the seed. The watcher connects, hears the seed's
+    /// inventory, then the seed opens an issue on the repository.
+    fn heard_from(name: &str, inventory: Option<radicle::node::config::InventoryMode>) -> Heard {
+        use radicle::node::routing::Store as _;
+        use radicle::node::Event;
+
+        let dir =
+            std::path::Path::new("/tmp").join(format!("radunit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (seed_home, watcher_home, work) =
+            (dir.join("seed"), dir.join("watcher"), dir.join("work"));
+        std::fs::create_dir_all(&seed_home).unwrap();
+        std::fs::create_dir_all(&watcher_home).unwrap();
+        std::fs::write(
+            seed_home.join("config.json"),
+            r#"{"preferredSeeds":[],"node":{"alias":"seed","network":"test","connect":[],"peers":{"type":"static"}}}"#,
+        )
+        .unwrap();
+
+        let repo = git2::Repository::init(&work).unwrap();
+        std::fs::write(work.join("README"), b"inventory\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path("README".as_ref()).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(
+            Some("refs/heads/main"),
+            &signature,
+            &signature,
+            "inventory",
+            &tree,
+            &[],
+        )
+        .unwrap();
+        let author = radicle::crypto::SigningKey::from_seed(radicle::crypto::Seed::new([5; 32]));
+        let rid =
+            crate::import::Import::prepare(&seed_home, &author, &work, "inventory", "", "main")
+                .expect("prepare")
+                .run(&mut |_| {})
+                .expect("import");
+
+        let start = |home: &std::path::Path,
+                     alias: &str,
+                     key: u8,
+                     listen: Vec<std::net::SocketAddr>,
+                     inventory: Option<radicle::node::config::InventoryMode>| {
+            let opts = super::Options {
+                home: home.to_path_buf(),
+                alias: alias.into(),
+                listen,
+                control_socket: false,
+                routing: Some(super::Routing {
+                    proxy: None,
+                    onion: radicle::node::config::AddressConfig::Drop,
+                    gate: super::hermetic::gate(),
+                }),
+                seeding_policy: None,
+                inventory,
+                isolated: false,
+                repositories: None,
+            };
+            super::hermetic::check(
+                &opts.home,
+                opts.isolated,
+                &opts.listen,
+                Some((None, &radicle::node::config::AddressConfig::Drop)),
+            );
+            let mut bytes = vec![key; 32];
+            let key = super::HostKey::from_bytes(&mut bytes).expect("32 bytes");
+            super::Embedded::start_with_key(opts, key).expect("start")
+        };
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let seed = start(&seed_home, "seed", 11, vec![listen], inventory);
+        let seed_nid: radicle::prelude::NodeId = seed.identity().nid.parse().unwrap();
+        std::fs::write(
+            watcher_home.join("config.json"),
+            format!(
+                r#"{{"preferredSeeds":["{seed_nid}@{listen}"],"node":{{"alias":"watcher","network":"test","connect":[],"peers":{{"type":"static"}},"seedingPolicy":{{"default":"allow","scope":"all"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let watcher = start(&watcher_home, "watcher", 12, vec![], None);
+
+        // Subscribed before the watcher connects, and drained as it goes:
+        // the node drops a subscriber whose channel is full.
+        let events = watcher.handle.events();
+        let (tx, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for event in events {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let report = watcher
+            .connect_seed_book(Duration::from_secs(10))
+            .expect("a seed book report");
+        assert_eq!(report.connected, 1, "{report:?}");
+
+        // The seed's inventories, until `done` says an event is the last.
+        let mut inventories = Vec::new();
+        let mut until = |done: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let Ok(event) = heard.recv_timeout(left) else {
+                    return false;
+                };
+                if let Event::InventoryAnnounced { nid, inventory, .. } = &event {
+                    if *nid == seed_nid {
+                        inventories.push(inventory.clone());
+                    }
+                }
+                if done(&event) {
+                    return true;
+                }
+            }
+        };
+        assert!(
+            until(
+                &|event| matches!(event, Event::InventoryAnnounced { nid, .. } if *nid == seed_nid)
+            ),
+            "the seed's inventory reaches the watcher"
+        );
+        // The watcher's reactor handled the inventory before this answer:
+        // its routing table is as the inventory left it.
+        watcher.connected_peers().expect("the watcher answers");
+        let routed = radicle::profile::Home::new(watcher_home.clone())
+            .unwrap()
+            .routing(Default::default())
+            .unwrap()
+            .get(&rid)
+            .unwrap()
+            .contains(&seed_nid);
+
+        seed.create_issue(rid, "Seen", "", vec![])
+            .expect("an issue");
+        let sigrefs = git2::Repository::open_bare(seed_home.join("storage").join(rid.canonical()))
+            .unwrap()
+            .refname_to_id(&format!("refs/namespaces/{seed_nid}/refs/rad/sigrefs"))
+            .unwrap()
+            .to_string();
+        let own_refs = until(&|event| match event {
+            Event::RefsAnnounced {
+                nid, rid: of, refs, ..
+            } => {
+                *nid == seed_nid
+                    && *of == rid
+                    && refs
+                        .iter()
+                        .any(|r| r.remote == seed_nid && r.at.to_string() == sigrefs)
+            }
+            _ => false,
+        });
+
+        watcher.shutdown().expect("clean shutdown");
+        seed.shutdown().expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+        Heard {
+            inventories,
+            routed,
+            own_refs,
+            rid,
+        }
+    }
+
+    #[test]
+    // Radicle I2, as Radicle does: the seed's inventory names the repository
+    // it seeds, and the watcher routes to it; its own writes are announced.
+    fn the_inventory_by_default_names_the_repositories_the_node_seeds() {
+        let heard = heard_from("inv-heard-default", None);
+        assert!(heard.inventories[0].contains(&heard.rid), "{heard:?}");
+        assert!(heard.routed, "{heard:?}");
+        assert!(heard.own_refs, "{heard:?}");
+    }
+
+    #[test]
+    // Radicle I2, "Don't announce what I seed": under `InventoryMode::None`
+    // the seed's every inventory is empty, so the watcher has no route to it
+    // for the repository it seeds, yet the refs of its own write, which
+    // `announce_refs` names by the profile's DID, still reach the watcher.
+    fn a_node_under_inventory_none_announces_no_repository_it_seeds() {
+        let heard = heard_from(
+            "inv-heard-none",
+            Some(radicle::node::config::InventoryMode::None),
+        );
+        assert!(!heard.inventories.is_empty(), "{heard:?}");
+        assert!(
+            heard
+                .inventories
+                .iter()
+                .all(|inventory| inventory.is_empty()),
+            "{heard:?}"
+        );
+        assert!(!heard.routed, "{heard:?}");
+        assert!(heard.own_refs, "{heard:?}");
     }
 }

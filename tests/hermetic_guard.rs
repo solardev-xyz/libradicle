@@ -37,6 +37,7 @@ fn options(home: &Path, listen: Vec<SocketAddr>, routing: Option<Routing>) -> Op
         control_socket: false,
         routing,
         seeding_policy: None,
+        inventory: None,
         isolated: false,
         repositories: None,
     }

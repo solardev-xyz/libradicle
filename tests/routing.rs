@@ -64,6 +64,7 @@ fn start(home: &Path, routing: Option<Routing>) -> Embedded {
             control_socket: true,
             routing,
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },
