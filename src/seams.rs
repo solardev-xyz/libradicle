@@ -143,6 +143,7 @@ mod tests {
                 gate: crate::hermetic::gate(),
             }),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         };

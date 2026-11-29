@@ -40,6 +40,7 @@ fn start(home: &str) -> Embedded {
             control_socket: true,
             routing: Some(common::routing()),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },

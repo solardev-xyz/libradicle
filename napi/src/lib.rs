@@ -166,6 +166,7 @@ fn node_options(home: String, alias: String) -> Options {
         control_socket: true,
         routing: None,
         seeding_policy: None,
+        inventory: None,
         isolated: false,
         repositories: None,
     };

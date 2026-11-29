@@ -106,6 +106,7 @@ fn start(home: &Path, gate: Option<Arc<Held>>) -> Result<Embedded, Error> {
                 None => Arc::new(Unresolved),
             }))),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },

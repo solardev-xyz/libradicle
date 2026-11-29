@@ -80,6 +80,7 @@ fn start_seeding(
             control_socket: true,
             routing: Some(common::routing()),
             seeding_policy,
+            inventory: None,
             isolated: false,
             repositories,
         },

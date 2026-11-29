@@ -57,6 +57,7 @@ fn start(home: &Path) -> Embedded {
             control_socket: false,
             routing: Some(common::routing_with(Some(Arc::new(Refusing)))),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },

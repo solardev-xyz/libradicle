@@ -118,6 +118,7 @@ fn start(home: &Path, gate: Arc<Wedge>, repositories: RepoGate) -> Embedded {
             control_socket: false,
             routing: Some(common::routing_with(Some(gate))),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: Some(repositories),
         },

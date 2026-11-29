@@ -161,6 +161,7 @@ fn start(home: &Path, alias: &str, key: u8, listen: Vec<SocketAddr>) -> Embedded
             control_socket: false,
             routing: Some(common::routing()),
             seeding_policy: None,
+            inventory: None,
             isolated: false,
             repositories: None,
         },
