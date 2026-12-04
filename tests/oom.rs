@@ -152,7 +152,9 @@ fn child() {
             exhaust_the_allocator();
             // SAFETY: first in the child, on the one thread that uses libgit2
             // or SQLite, before either is used.
-            returned(unsafe { libradicle::process_init() }.map(drop));
+            returned(
+                unsafe { libradicle::process_init(libradicle::OwnerValidation::On) }.map(drop),
+            );
         }
         "libgit2-realloc" => {
             init();
@@ -208,7 +210,7 @@ fn child() {
             db.execute("SELECT 1").unwrap();
             // SAFETY: the one thread that uses libgit2 or SQLite in this
             // child. SQLite is initialized: the call must refuse.
-            match unsafe { libradicle::process_init() } {
+            match unsafe { libradicle::process_init(libradicle::OwnerValidation::On) } {
                 Err(libradicle::Error::ProcessInit(why)) => {
                     assert!(why.contains("SQLITE_MISUSE"), "{why}");
                 }
@@ -227,7 +229,7 @@ fn child() {
 fn init() {
     // SAFETY: first in the child, on the one thread that uses libgit2 or
     // SQLite, before either is used.
-    unsafe { libradicle::process_init() }.expect("process_init");
+    unsafe { libradicle::process_init(libradicle::OwnerValidation::On) }.expect("process_init");
 }
 
 /// An object database with an in-memory backend only, which has no write

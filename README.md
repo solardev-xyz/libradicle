@@ -131,6 +131,13 @@ It also makes out of memory in libgit2 or SQLite end the process with exit 71
 out-of-memory error that reaches the host anyway. The bindings call neither,
 because they run in a host's process.
 
+Its argument sets libgit2's owner validation (`OwnerValidation`), the check
+that refuses a repository another principal owns. A process whose repositories
+are only its own storage may turn it off. freedom-radicled's `serve` does: on
+Windows it runs under a restricted token that holds Administrators deny-only,
+so a home an elevated process made would fail the check. A host that opens a
+working copy it doesn't own leaves it on, as freedom-radicled's import does.
+
 ## License
 
 MIT OR Apache-2.0, at your option: [`LICENSE-MIT`](LICENSE-MIT) or
