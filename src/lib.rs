@@ -3492,12 +3492,59 @@ pub unsafe fn isolate_git_config() -> Result<GitConfigIsolated, Error> {
         .map_err(Error::GitConfig)
 }
 
-/// Sets up a service process: what [`isolate_git_config`] does, and the
-/// fail-stop on out of memory of freedom-core design 0010 ("The memory cap",
-/// 0008's question 10). From then on, an allocation that libgit2 or SQLite
-/// asks of the C library's allocator and doesn't get ends the process with
-/// [`OUT_OF_MEMORY_EXIT`] (71), on whichever thread it fails, and is never
-/// returned to their caller as an error:
+/// Whether libgit2 checks who owns a repository before it opens it
+/// (`GIT_OPT_SET_OWNER_VALIDATION`), as [`process_init`] sets it for the
+/// whole process.
+///
+/// libgit2's check (git's `safe.directory` rule, CVE-2022-24765) refuses to
+/// open a repository whose directory another principal owns, with
+/// `GIT_EOWNER` ("not owned by current user", [`git2::ErrorCode::Owner`]).
+/// It guards a process that opens a path someone else could have made: a
+/// working copy, or a directory above one, that another account planted,
+/// whose configuration would then apply to the process. libgit2 1.9.6
+/// accepts an owner that is:
+///
+/// - **on Unix,** the effective user; or, for a process running as root,
+///   the user `SUDO_UID` names;
+/// - **on Windows,** the token's user; or `BUILTIN\Administrators` or
+///   `SYSTEM`, if the token is a member of that group
+///   (`CheckTokenMembership`).
+///
+/// [`process_init`] turns it off ([`OwnerValidation::Off`]) for a service
+/// whose repositories are all its own storage: its Radicle home, which no
+/// other account can write. Windows needs that under a restricted token
+/// that holds `BUILTIN\Administrators` deny-only, as freedom-core design
+/// 0010's token for freedom-radicled's `serve` does. An elevated
+/// administrator's files are owned by Administrators wherever that is the
+/// default owner (Windows Server's default, or a client with that policy).
+/// Then a home an elevated process made fails the check in the restricted
+/// process: `CheckTokenMembership` ignores a deny-only group, and every
+/// repository is refused.
+///
+/// Elsewhere it changes nothing for a repository the same user owns, which
+/// the check accepts anyway; it only lets the process open one that another
+/// principal owns.
+///
+/// A host that opens a working copy it doesn't own, or one it can't be
+/// sure only it wrote, leaves it [`OwnerValidation::On`]. So does
+/// freedom-radicled's import process, which reads the user's working copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerValidation {
+    /// libgit2's default: a repository another principal owns is refused
+    /// with `GIT_EOWNER`.
+    On,
+    /// No owner is checked: for a process whose repositories are only its
+    /// own storage.
+    Off,
+}
+
+/// Sets up a service process: what [`isolate_git_config`] does, libgit2's
+/// owner validation as `owner_validation` asks ([`OwnerValidation`]), and
+/// the fail-stop on out of memory of freedom-core design 0010 ("The memory
+/// cap", 0008's question 10). From then on, an allocation that libgit2 or
+/// SQLite asks of the C library's allocator and doesn't get ends the
+/// process with [`OUT_OF_MEMORY_EXIT`] (71), on whichever thread it fails,
+/// and is never returned to their caller as an error:
 ///
 /// - **libgit2:** its allocator is replaced (`GIT_OPT_SET_ALLOCATOR`) by one
 ///   that calls the C library's `malloc`, `realloc` and `free`, as libgit2's
@@ -3524,10 +3571,12 @@ pub unsafe fn isolate_git_config() -> Result<GitConfigIsolated, Error> {
 /// allocator's layout libradicle declares, and reads SQLite's default
 /// methods, which SQLite refuses once it is initialized. If either fails, it
 /// changes nothing and returns [`Error::ProcessInit`]. Then it installs both
-/// hooks, and empties libgit2's search paths as [`isolate_git_config`] does,
-/// whose result it returns (the first one's, if that ran before).
+/// hooks, sets libgit2's owner validation, and empties libgit2's search
+/// paths as [`isolate_git_config`] does, whose result it returns (the first
+/// one's, if that ran before).
 ///
-/// A later call returns the first one's result and changes nothing.
+/// A later call returns the first one's result and changes nothing, its
+/// `owner_validation` included.
 ///
 /// # Safety
 ///
@@ -3538,10 +3587,11 @@ pub unsafe fn isolate_git_config() -> Result<GitConfigIsolated, Error> {
 ///
 /// - It writes state that libgit2 and SQLite read on every thread without
 ///   synchronization: libgit2's allocator table, which every libgit2
-///   allocation reads, its search paths ([`isolate_git_config`]'s
-///   `# Safety`), and SQLite's global configuration, whose `sqlite3_config`
-///   SQLite documents as not threadsafe. A libgit2 or SQLite call on another
-///   thread at the same time is a data race.
+///   allocation reads, its owner validation flag, which every repository
+///   open reads, its search paths ([`isolate_git_config`]'s `# Safety`), and
+///   SQLite's global configuration, whose `sqlite3_config` SQLite documents
+///   as not threadsafe. A libgit2 or SQLite call on another thread at the
+///   same time is a data race.
 /// - SQLite's allocator can be replaced only before SQLite initializes,
 ///   which its first use does (`sqlite3_initialize`, run by the first open).
 ///   After that, the call returns [`Error::ProcessInit`] and changes nothing.
@@ -3550,13 +3600,25 @@ pub unsafe fn isolate_git_config() -> Result<GitConfigIsolated, Error> {
 ///   before it, with libgit2's default, the hooks free with the same `free`.
 /// - The process accepts ending, at once and with nothing else run, at any
 ///   allocation libgit2 or SQLite can't get.
-pub unsafe fn process_init() -> Result<GitConfigIsolated, Error> {
+pub unsafe fn process_init(owner_validation: OwnerValidation) -> Result<GitConfigIsolated, Error> {
     static HOOKS: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     HOOKS
-        // SAFETY: no other thread uses libgit2 or SQLite, and SQLite isn't
-        // initialized (this function's `# Safety`); the `OnceLock` runs it
-        // once.
-        .get_or_init(|| unsafe { oom::install() })
+        .get_or_init(|| {
+            // SAFETY: no other thread uses libgit2 or SQLite, and SQLite
+            // isn't initialized (this function's `# Safety`); the `OnceLock`
+            // runs it once.
+            unsafe { oom::install() }?;
+            // After the allocator, which must precede libgit2's
+            // initialization; only once the hooks are in, so that a refusal
+            // above changes nothing.
+            // SAFETY: `GIT_OPT_SET_OWNER_VALIDATION` writes a process-wide
+            // flag that every repository open reads unsynchronized; no other
+            // thread uses libgit2 (this function's `# Safety`).
+            unsafe {
+                git2::opts::set_verify_owner_validation(owner_validation == OwnerValidation::On)
+            }
+            .map_err(|e| e.message().to_owned())
+        })
         .clone()
         .map_err(Error::ProcessInit)?;
     // SAFETY: as above.
