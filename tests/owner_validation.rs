@@ -26,6 +26,11 @@
 //! Each case first checks the repository opens before its owner changes, and
 //! is refused after it in a child that never calls `process_init`: so a
 //! refusal is the owner's, not the repository's.
+//!
+//! Every child opens with libgit2's search paths empty (`process_init`, or
+//! `isolate_git_config` alone): libgit2's check also accepts a repository a
+//! global or system `safe.directory` names, and a CI runner's system
+//! configuration can name `*`, as GitHub's images do.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +55,7 @@ fn off_opens_a_repository_another_principal_owns() {
 }
 
 /// With it on, the same repository is refused with `GIT_EOWNER`, as libgit2
-/// refuses it without `process_init`.
+/// refuses it without `process_init` (with its search paths emptied alone).
 #[test]
 fn on_refuses_it_as_libgit2_does_by_default() {
     let repo = Foreign::new("on");
@@ -73,7 +78,7 @@ fn child() {
     };
     let repo = PathBuf::from(std::env::var_os(REPO).expect("the repository"));
     match case.as_str() {
-        "default" => {}
+        "default" => isolate(),
         "off" => init(OwnerValidation::Off),
         "on" => init(OwnerValidation::On),
         "off-then-on" => {
@@ -89,6 +94,8 @@ fn child() {
                 Err(libradicle::Error::ProcessInit(_)) => {}
                 other => panic!("process_init after SQLite: {other:?}"),
             }
+            // It emptied no search path either.
+            isolate();
         }
         other => panic!("unknown case {other:?}"),
     }
@@ -103,6 +110,13 @@ fn init(owner_validation: OwnerValidation) {
     // SAFETY: first in the child, on the one thread that uses libgit2 or
     // SQLite, before either is used. A second call has no requirement.
     unsafe { libradicle::process_init(owner_validation) }.expect("process_init");
+}
+
+/// libgit2's search paths emptied, and nothing else (the module's docs).
+fn isolate() {
+    // SAFETY: on the one thread that uses libgit2 in this child, as its
+    // contract asks.
+    unsafe { libradicle::isolate_git_config() }.expect("isolate_git_config");
 }
 
 /// As heartwood's storage opens a repository: bare, by its path alone.
