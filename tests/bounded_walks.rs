@@ -1121,6 +1121,154 @@ fn a_huge_issue_is_refused_before_it_is_loaded() {
     let _ = &mut f;
 }
 
+/// How many patches, and how many issues,
+/// [`counts_need_no_sort_under_sqlites_heap_limit`] caches, and the bytes of
+/// each one's JSON.
+const COUNTED: usize = 128;
+const COUNTED_JSON: usize = 256 * 1024;
+
+/// heartwood#34: the patch and issue counts that `repo_info` and
+/// `list_repos` read (`repo_info_with`) count by status in one pass, with
+/// no sort. Their old `GROUP BY` held every cached patch's or issue's JSON
+/// in a temp B-tree: with SQLite's temp files in memory, as freedom-radicled
+/// builds SQLite (`SQLITE_TEMP_STORE=3`, freedom-core #599), a repository
+/// whose cached patches were larger than SQLite's heap limit failed
+/// `repo_info` and the listing with out of memory. Here, 32 MiB of patches
+/// and 32 MiB of issues, and a limit 16 MiB above what SQLite holds, room
+/// for the reads' page caches but not for a sort: the reads answer, and the
+/// old statements, the control, are out of memory. In a child, as the limit
+/// and the auto extension are the process's.
+#[test]
+fn counts_need_no_sort_under_sqlites_heap_limit() {
+    const NAME: &str = "counts_need_no_sort_under_sqlites_heap_limit";
+    if !is_child(NAME) {
+        let out = in_child(NAME);
+        assert!(out.contains("temp_store: 2"), "{out}");
+        let open = format!("{COUNTED} open patches, {} open issues", COUNTED + 2);
+        for read in [
+            "repo_info",
+            "repo_info_bounded",
+            "list_repos",
+            "list_repos_bounded",
+        ] {
+            assert!(out.contains(&format!("{read}: {open}")), "{out}");
+        }
+        assert!(out.contains("grouped patches: out of memory"), "{out}");
+        assert!(out.contains("grouped issues: out of memory"), "{out}");
+        return;
+    }
+    let f = fixture("radcounts");
+    let (node, rid) = (&f.node, f.rid);
+    let cache = f.dir.join("home/cobs/cache.db");
+    {
+        let db = sqlite::open(&cache).unwrap();
+        db.execute("BEGIN").unwrap();
+        let padding = "p".repeat(COUNTED_JSON);
+        let json = format!(r#"{{"state":{{"status":"open"}},"padding":"{padding}"}}"#);
+        for (table, column) in [("patches", "patch"), ("issues", "issue")] {
+            let mut stmt = db
+                .prepare(format!(
+                    "INSERT INTO {table} (id, repo, {column}) VALUES (?1, ?2, ?3)"
+                ))
+                .unwrap();
+            for i in 0..COUNTED {
+                stmt.reset().unwrap();
+                stmt.bind((1, format!("{i:040x}").as_str())).unwrap();
+                stmt.bind((2, rid.urn().as_str())).unwrap();
+                stmt.bind((3, json.as_str())).unwrap();
+                assert_eq!(stmt.next().unwrap(), sqlite::State::Done);
+            }
+        }
+        db.execute("COMMIT").unwrap();
+    }
+
+    // SAFETY: `temp_store_memory` is an extension entry point, as
+    // `sqlite3_auto_extension` asks, cast to the type it takes.
+    let rc = unsafe {
+        sqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
+            EntryPoint,
+            unsafe extern "C" fn(),
+        >(temp_store_memory)))
+    };
+    assert_eq!(rc, sqlite::ffi::SQLITE_OK, "sqlite3_auto_extension");
+    let control = sqlite::open(&cache).unwrap();
+    let mut stmt = control.prepare("PRAGMA temp_store").unwrap();
+    assert_eq!(stmt.next().unwrap(), sqlite::State::Row);
+    println!("temp_store: {}", stmt.read::<i64, _>(0).unwrap());
+    drop(stmt);
+    // SAFETY: neither call has a precondition.
+    unsafe {
+        let used = sqlite::ffi::sqlite3_memory_used();
+        sqlite::ffi::sqlite3_hard_heap_limit64(used + 16 * MIB as i64);
+    }
+
+    let bounds = Bounds::for_binding();
+    let open = |info: &libradicle::RepoInfo| {
+        format!(
+            "{} open patches, {} open issues",
+            info.patches_open, info.issues_open
+        )
+    };
+    let print = |read: &str, info: Result<libradicle::RepoInfo, Error>| match info {
+        Ok(info) => println!("{read}: {}", open(&info)),
+        Err(e) => println!("{read}: {e}"),
+    };
+    print("repo_info", node.repo_info(rid));
+    print("repo_info_bounded", node.repo_info_bounded(rid, &bounds));
+    let one = |repos: Result<Vec<libradicle::RepoInfo>, Error>| {
+        repos.map(|mut repos| {
+            assert_eq!(repos.len(), 1);
+            repos.remove(0)
+        })
+    };
+    print("list_repos", one(node.list_repos()));
+    print("list_repos_bounded", one(node.list_repos_bounded(&bounds)));
+
+    // The control: the statements that counted before, which group by the
+    // status, under the same limit and temp store.
+    for (table, column) in [("patches", "patch"), ("issues", "issue")] {
+        let grouped = format!(
+            "SELECT {column}->'$.state' AS state, COUNT(*) AS count FROM {table} \
+             WHERE repo = ?1 GROUP BY {column}->'$.state.status'"
+        );
+        let mut stmt = control.prepare(grouped).unwrap();
+        stmt.bind((1, rid.urn().as_str())).unwrap();
+        match stmt.next() {
+            Err(e) if e.code == Some(sqlite::ffi::SQLITE_NOMEM as isize) => {
+                println!("grouped {table}: out of memory")
+            }
+            other => println!("grouped {table}: {other:?}"),
+        }
+    }
+}
+
+/// An extension's entry point (`sqlite3_loadext_entry`).
+type EntryPoint = unsafe extern "C" fn(
+    *mut sqlite::ffi::sqlite3,
+    *mut *mut std::ffi::c_char,
+    *const std::ffi::c_void,
+) -> std::ffi::c_int;
+
+/// Keeps a connection's temp files in memory: as an auto extension, every
+/// connection's from then on.
+unsafe extern "C" fn temp_store_memory(
+    db: *mut sqlite::ffi::sqlite3,
+    _error: *mut *mut std::ffi::c_char,
+    _api: *const std::ffi::c_void,
+) -> std::ffi::c_int {
+    // SAFETY: `db` is the connection SQLite is opening, and the statement a
+    // C string.
+    unsafe {
+        sqlite::ffi::sqlite3_exec(
+            db,
+            c"PRAGMA temp_store = MEMORY".as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 /// The bounded history is in radicle-surf's order, libgit2's revwalk
 /// without sorting flags: through merges, and across commits whose times
 /// tie.
