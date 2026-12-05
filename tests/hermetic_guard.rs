@@ -5,7 +5,7 @@
 //!
 //! - **The gate:** a node on a fresh profile, whose default configuration
 //!   (the main network, a dynamic peer set) dials Radicle's bootstrap nodes
-//!   by name.
+//!   and the shipped seeds by name.
 //! - **The options**, which the gate is never asked about: an off-host SOCKS
 //!   proxy, an off-host onion proxy, a listener on every interface, and a
 //!   node with no routing of its own whose `config.json` names an off-host
@@ -149,9 +149,11 @@ fn ends_loudly(case: &str) -> String {
 #[test]
 fn a_test_node_that_would_leave_the_host_fails_its_test_loudly() {
     let stderr = ends_loudly("bootstrap");
+    // Whichever of the address book's seeds the node dials first: Iris or
+    // Rosa, heartwood's bootstrap nodes, or one of the shipped seeds.
     assert!(
         stderr.contains("a test node tried to reach the name")
-            && stderr.contains("radicle.network, through DNS, off this host"),
+            && stderr.contains(", through DNS, off this host"),
         "{stderr}"
     );
 }

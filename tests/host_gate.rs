@@ -36,9 +36,9 @@ fn key(byte: u8) -> HostKey {
     HostKey::from_bytes(&mut bytes).expect("32 bytes")
 }
 
-/// A home whose node dials no one by itself: the test network, a static
-/// peer set, and no preferred seeds (one would bring the shipped seed book
-/// after it). Under TMPDIR, unless that is too deep for a Unix socket path.
+/// A home whose node dials no one by itself: the test network, which takes
+/// no shipped seed book, a static peer set, and no preferred seeds. Under
+/// TMPDIR, unless that is too deep for a Unix socket path.
 fn home(name: &str) -> PathBuf {
     let name = format!("{name}-{}", std::process::id());
     let mut home = std::env::temp_dir().join(&name);

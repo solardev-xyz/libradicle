@@ -1,6 +1,8 @@
 //! The seed book (`seeds::effective` and `seeds::install`): a profile's
 //! preferred seeds, then the shipped seeds, which are seeds of the main
 //! network. A profile on another network gets its preferred seeds alone.
+//! A profile with none, as heartwood writes every new one, gets the shipped
+//! seeds on the main network, and nothing on another.
 //!
 //! Every node here dials through a gate that refuses every target and
 //! resolves no name, so a dial fails before any socket or DNS query.
@@ -34,16 +36,28 @@ const PREFERRED: &str = "z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw@127.0.
 
 /// A home on `network` with a static peer set and one preferred seed.
 fn home(name: &str, network: &str) -> PathBuf {
-    let home = std::env::temp_dir().join(format!("lr-seeds-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    configured(name, network, &format!(r#""{PREFERRED}""#))
+}
+
+/// A home on `network` with a static peer set and `seeds`, the members of
+/// its `preferredSeeds`.
+fn configured(name: &str, network: &str, seeds: &str) -> PathBuf {
+    let home = empty(name);
     std::fs::write(
         home.join("config.json"),
         format!(
-            r#"{{"preferredSeeds":["{PREFERRED}"],"node":{{"alias":"seeds","network":"{network}","connect":[],"peers":{{"type":"static"}}}}}}"#
+            r#"{{"preferredSeeds":[{seeds}],"node":{{"alias":"seeds","network":"{network}","connect":[],"peers":{{"type":"static"}}}}}}"#
         ),
     )
     .unwrap();
+    home
+}
+
+/// An empty home: no `config.json`, as before a node's first start.
+fn empty(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("lr-seeds-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
     home
 }
 
@@ -107,6 +121,47 @@ fn a_main_network_profile_with_a_preferred_seed_gets_the_shipped_seeds_after_it(
     // The preferred seed, then the fourteen shipped ones.
     assert_eq!(seed_book(&node), 15);
     assert_eq!(address_book(&home).len(), 14);
+    node.shutdown().expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_main_network_profile_with_no_preferred_seed_gets_the_shipped_seeds() {
+    let home = configured("main-none", "main", "");
+    let node = start(&home);
+    // An empty list is no longer a host's isolation: `Options::isolated` is.
+    assert_eq!(seed_book(&node), 14);
+    assert_eq!(address_book(&home).len(), 14);
+    node.shutdown().expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_fresh_home_gets_the_shipped_seeds() {
+    let home = empty("fresh");
+    let node = start(&home);
+    // The profile the node wrote: heartwood's defaults, the main network and
+    // no preferred seed (heartwood 5790e319).
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["preferredSeeds"], serde_json::json!([]), "{config}");
+    assert_eq!(seed_book(&node), 14);
+    // The shipped seeds, Iris and Rosa among them, whom heartwood's own
+    // bootstrap of an empty address book adds too.
+    assert_eq!(address_book(&home).len(), 14);
+    node.shutdown().expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_test_network_profile_with_no_preferred_seed_has_no_seed_book() {
+    let home = configured("test-none", "test", "");
+    let node = start(&home);
+    let report = node
+        .connect_seed_book(Duration::from_secs(10))
+        .expect("a seed book report");
+    assert_eq!((report.attempted, report.target), (0, 0), "{report:?}");
+    assert!(address_book(&home).is_empty());
     node.shutdown().expect("clean shutdown");
     let _ = std::fs::remove_dir_all(&home);
 }

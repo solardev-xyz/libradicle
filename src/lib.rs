@@ -124,6 +124,11 @@ pub struct Options {
     ///   asking the gate.
     ///
     /// It still serves the host from local storage.
+    ///
+    /// This, and not an empty `preferredSeeds`, is how a host asks for a node
+    /// that reaches no one: on the main network an empty list takes the
+    /// shipped seed book, as every fresh home's does (heartwood writes no
+    /// preferred seed into a new profile).
     pub isolated: bool,
     /// The repository gate the node consults before it fetches a
     /// repository, updates its COB cache, announces it or serves it
@@ -1168,7 +1173,9 @@ impl Embedded {
             gate,
             repositories.clone(),
         )?;
-        if !opts.isolated && !seed_book.is_empty() {
+        // The shipped seeds, on the main network alone (`seeds::install`),
+        // and never for an isolated node, whose address book takes none.
+        if !opts.isolated {
             seeds::install(&profile)?;
         }
         let handle = runtime.handle.clone();

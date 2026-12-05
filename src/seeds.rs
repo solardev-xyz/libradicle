@@ -147,17 +147,18 @@ fn ships(profile: &Profile) -> bool {
 /// Merge explicit user preferences with the device's successful seed history
 /// and finally the shipped cold-start prior. The historical Iris/Rosa defaults
 /// are recognized by node ID and therefore do not jump to the front merely
-/// because Heartwood wrote them into a new profile.
+/// because an older Heartwood wrote them into a new profile.
 ///
 /// The shipped prior is the main network's: a profile on another network
 /// gets its preferred seeds alone.
+///
+/// An empty `preferredSeeds` takes the shipped prior too. Heartwood writes
+/// none into a new profile since 5790e319 ("radicle/config: Do not populate
+/// `preferred_seeds`"), and a profile without the key reads as empty, so an
+/// empty list no longer says anything a host meant: it is every fresh home.
+/// A host asks for a node that reaches no one with `Options::isolated`, whose
+/// gate refuses every dial of this book and which installs none of it.
 pub(crate) fn effective(profile: &Profile) -> Result<Vec<Candidate>, Error> {
-    // An explicitly empty preferred-seed list is the established way for a
-    // host to request an isolated node. Do not silently defeat that intent
-    // with shipped defaults.
-    if profile.config.preferred_seeds.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut shipped = if ships(profile) {
         shipped()?
     } else {
