@@ -18,7 +18,7 @@ no-spawn = ["libradicle/no-spawn"]
 
 [dependencies]
 libradicle = { path = ".." }
-radicle = { git = "https://github.com/solardev-xyz/heartwood", rev = "e1de01e26f8e6c299c47b4399c98215024a12a5e" }
+radicle = { git = "https://github.com/solardev-xyz/heartwood", rev = "ac699a3116778df1b3909787a6156159455d1ef4" }
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
 serde_json = "1"
