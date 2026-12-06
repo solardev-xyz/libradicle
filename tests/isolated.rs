@@ -28,8 +28,8 @@ fn peer() -> radicle::node::NodeId {
 }
 
 /// A home whose `config.json` has a dynamic peer set on `network`, and
-/// connects to `connect`, if any. Its one preferred seed is `seed`, which
-/// gives it the shipped seed book after it, and it has none otherwise. Under
+/// connects to `connect`, if any. Its one preferred seed is `seed`, if any:
+/// on the main network the shipped seed book comes after it, or alone. Under
 /// TMPDIR, unless that is too deep for a Unix socket path.
 fn home(name: &str, network: &str, connect: Option<String>, seed: Option<String>) -> PathBuf {
     let name = format!("{name}-{}", std::process::id());
@@ -160,11 +160,12 @@ fn an_isolated_node_dials_no_one() {
 }
 
 #[test]
-// R-12 part 3: on the main network, with a preferred seed and so the shipped
-// seed book, an isolated node takes neither of Radicle's bootstrap nodes,
-// Iris and Rosa, nor the shipped seeds, into its address book, and listens on
-// no address it was given. Its seed book is still there, and connecting to
-// it reaches no seed: every dial fails, the preferred seed's among them.
+// R-12 part 3: on the main network, with a preferred seed and the shipped
+// seed book after it, an isolated node takes neither of Radicle's bootstrap
+// nodes, Iris and Rosa, nor the shipped seeds, into its address book, and
+// listens on no address it was given. Its seed book is still there, and
+// connecting to it reaches no seed: every dial fails, the preferred seed's
+// among them.
 fn an_isolated_node_takes_no_bootstrap_nodes_and_listens_nowhere() {
     let seed = Peer::new();
     let home = home(
@@ -199,6 +200,40 @@ fn an_isolated_node_takes_no_bootstrap_nodes_and_listens_nowhere() {
     assert!(
         !seed.dialled(Duration::from_millis(500)),
         "an isolated node dialled its preferred seed"
+    );
+
+    node.shutdown().expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+// R-12 part 3, with no preferred seed, as heartwood writes every new profile:
+// the main network's shipped seed book is the node's, and isolated, the node
+// takes none of it, nor Iris or Rosa, into its address book, and every dial
+// of the book fails at its gate, before any socket or name lookup.
+fn an_isolated_node_with_no_preferred_seed_dials_none_of_the_shipped_seeds() {
+    let home = home("radisolatednone", "main", None, None);
+    let node = start(&home, true, vec![]);
+
+    let addresses = radicle::profile::Home::new(&home)
+        .unwrap()
+        .addresses(Default::default())
+        .unwrap();
+    assert!(
+        addresses.is_empty().unwrap(),
+        "an isolated node's address book holds {} node(s)",
+        addresses.len().unwrap()
+    );
+    let report = node
+        .connect_seed_book(Duration::from_secs(10))
+        .expect("a seed book report");
+    // The fourteen shipped seeds, each refused.
+    assert_eq!(report.attempted, 14, "{report:?}");
+    assert_eq!(report.connected, 0, "{report:?}");
+    assert_eq!(report.failures.len(), report.attempted, "{report:?}");
+    assert!(
+        addresses.is_empty().unwrap(),
+        "an isolated node's address book took a seed it dialled"
     );
 
     node.shutdown().expect("clean shutdown");

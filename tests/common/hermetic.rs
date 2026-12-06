@@ -15,10 +15,10 @@
 //!   dial goes through, the onion proxy, and the addresses it listens on.
 //!   For a node with no routing of its own (`routing: None`, whose gate
 //!   resolves through the system and asks the proxy to resolve), it is its
-//!   home's `config.json`: a static peer set, no preferred seeds (one would
-//!   bring the shipped seed book after it), proxies at loopback, and
-//!   `connect` peers at loopback addresses, or named only through a loopback
-//!   proxy.
+//!   home's `config.json`: a static peer set (a dynamic one takes Radicle's
+//!   bootstrap nodes and, on the main network, the shipped seed book), no
+//!   preferred seeds, proxies at loopback, and `connect` peers at loopback
+//!   addresses, or named only through a loopback proxy.
 //!
 //! An isolated node's own gate refuses every target, whatever this one says,
 //! and it listens nowhere, so its peers, names and listeners aren't checked.

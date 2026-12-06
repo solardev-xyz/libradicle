@@ -59,9 +59,14 @@ Cold starts merge explicit user seeds with a shipped, independents-first
 14-node DNS seed book. Six dials run concurrently with a five-second per-seed
 timeout and stop pulling new candidates when four connections stand. Successful
 outcomes are retained by Heartwood's local `node.db`, so later starts promote
-the seeds that work from that device's network position. Setting
-`preferredSeeds` to an empty list remains an explicit opt-out for isolated
-profiles.
+the seeds that work from that device's network position. The shipped book is
+for a main-network profile with a dynamic peer set, Heartwood's default. A
+profile on another network, or with a static peer set (`"peers": {"type":
+"static"}`), gets its preferred seeds alone. An empty `preferredSeeds`, which
+is what Heartwood writes into a new profile, takes the shipped book too. A
+host that wants a node reaching no one at all sets `Options::isolated`. The
+napi and UniFFI `start` take it as an optional last argument, `false` by
+default.
 
 `cloneRepoWithProgress(rid, timeoutMs, cb)` pushes one JSON progress event
 per phase to a `(event: string) => void` callback (via a napi

@@ -37,8 +37,9 @@ fn key(byte: u8) -> HostKey {
 }
 
 /// A home whose node dials no one by itself: the test network, a static
-/// peer set, and no preferred seeds (one would bring the shipped seed book
-/// after it). Under TMPDIR, unless that is too deep for a Unix socket path.
+/// peer set, which takes neither bootstrap nodes nor the shipped seed book,
+/// and no preferred seeds. Under TMPDIR, unless that is too deep for a Unix
+/// socket path.
 fn home(name: &str) -> PathBuf {
     let name = format!("{name}-{}", std::process::id());
     let mut home = std::env::temp_dir().join(&name);
