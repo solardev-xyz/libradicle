@@ -38,6 +38,11 @@ pub enum Error {
     NoSeeds(RepoId),
     #[error("fetching {0} failed: {1}")]
     FetchFailed(RepoId, String),
+    /// A clone's overall budget ran out ([`crate::FetchPolicy`]), at
+    /// whichever step it was: its seed, its look for seeds, or a fetch. A
+    /// call it stopped waiting for goes on in the background
+    /// ([`crate::Embedded::waiting_on_node`]): a seed may still be written,
+    /// and a fetch may still change storage, until the node answers it.
     #[error("fetching {0} timed out")]
     Timeout(RepoId),
     /// A clone, or a bounded walk, cancelled through its `CancelToken`.
@@ -75,6 +80,13 @@ pub enum Error {
     /// their bounds or past them. Nothing of `call` reached the node.
     #[error("{call} wasn't sent: {waiting} calls are already waiting on the node")]
     NodeBusy { call: &'static str, waiting: usize },
+    /// A clone's `call` wasn't sent: `waiting` of the clones' calls were
+    /// already waiting on the node's reactor, as many as may at once
+    /// ([`crate::CLONE_WAIT_LIMIT`]), within their clones' budgets or past
+    /// them. Nothing of `call` reached the node; the clone's steps before it
+    /// did.
+    #[error("{call} wasn't sent: {waiting} of the clones' calls are already waiting on the node")]
+    CloneBusy { call: &'static str, waiting: usize },
     /// An alias Radicle refuses (empty, too long, or with whitespace or
     /// control characters), for a fresh profile's `config.json`.
     #[error("invalid node alias: {0}")]
@@ -287,6 +299,7 @@ impl Error {
             | Error::ShutdownTimeout(_)
             | Error::NodeDeadline { .. }
             | Error::NodeBusy { .. }
+            | Error::CloneBusy { .. }
             | Error::InvalidCobId(_)
             | Error::NotATree(_)
             | Error::NotABlob(_)

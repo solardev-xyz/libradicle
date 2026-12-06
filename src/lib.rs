@@ -56,7 +56,7 @@ use meter::Meter;
 pub use objects::{commit_held, raw_held, tree_held};
 use objects::{Objects, Walk};
 use waits::Waits;
-pub use waits::{NodeWait, NODE_ANSWER_WITHIN, NODE_WAIT_LIMIT};
+pub use waits::{NodeWait, CANCEL_SLICE, CLONE_WAIT_LIMIT, NODE_ANSWER_WITHIN, NODE_WAIT_LIMIT};
 
 /// Options for starting an embedded Radicle stack.
 #[derive(Debug, Clone)]
@@ -344,6 +344,9 @@ pub struct Network {
     seed_book: Arc<Vec<seeds::Candidate>>,
     /// The node's repository gate ([`Options::repositories`]).
     repositories: radicle::node::gate::RepoGate,
+    /// The node's calls waiting on its reactor, the [`Embedded`]'s: a
+    /// clone's are listed with the others ([`Embedded::waiting_on_node`]).
+    waits: Waits,
 }
 
 /// One failed seed dial observed before bootstrap reached its readiness target
@@ -421,9 +424,17 @@ impl Progress {
 /// Retry and timeout policy for a clone/fetch.
 #[derive(Debug, Clone)]
 pub struct FetchPolicy {
-    /// Overall wall-clock budget for the whole clone across all candidates.
+    /// Overall wall-clock budget for the whole clone, from its start: its
+    /// seed, its look for seeds and every candidate's fetches. Each step
+    /// that waits on the node waits within what is left of it, and past it
+    /// the clone answers [`Error::Timeout`] ([`Network::clone_repo_with`]).
     pub overall_timeout: Duration,
-    /// Per-attempt timeout handed to the node's fetch command.
+    /// Per-attempt timeout handed to the node's fetch command, cut to what
+    /// is left of the overall budget ([`Self::attempt_timeout`]). It is
+    /// heartwood's, from the moment its fetch starts: a fetch heartwood
+    /// queues first, behind another from the same peer, runs that much
+    /// after it leaves the queue. The clone waits only until its overall
+    /// budget ends.
     pub peer_timeout: Duration,
     /// Retries per candidate while its session is still coming up
     /// ("not connected"); other failures advance immediately.
@@ -444,6 +455,17 @@ impl Default for FetchPolicy {
 }
 
 impl FetchPolicy {
+    /// The timeout for an attempt started at `now` in a clone whose overall
+    /// budget ends at `deadline`: `peer_timeout`, or what is left of the
+    /// budget if that is shorter. Without the cut, an attempt started just
+    /// before the deadline would have heartwood's fetch run a whole
+    /// `peer_timeout` past it (heartwood's fetch can't be cancelled). The
+    /// clone itself waits for its answer only until `deadline`.
+    pub fn attempt_timeout(&self, deadline: Instant, now: Instant) -> Duration {
+        self.peer_timeout
+            .min(deadline.saturating_duration_since(now))
+    }
+
     /// Policy from a single overall timeout, keeping sensible defaults for
     /// the rest (used by the legacy `clone_repo(rid, timeout)` entry point).
     pub fn from_timeout(timeout: Duration) -> Self {
@@ -685,15 +707,25 @@ fn dial_seed(
 }
 
 impl Network {
-    fn connected_seed_ids(&mut self) -> Result<HashSet<NodeId>, Error> {
+    /// The seed book's seeds whose sessions are connected, for the clone of
+    /// `rid` ([`Waits::clone_call`]).
+    fn connected_seed_ids(
+        &self,
+        rid: RepoId,
+        deadline: Option<Instant>,
+        cancel: &CancelToken,
+    ) -> Result<HashSet<NodeId>, Error> {
         let seed_ids = self
             .seed_book
             .iter()
             .map(seeds::Candidate::nid)
             .collect::<HashSet<_>>();
-        Ok(self
-            .handle
-            .sessions()?
+        let sessions =
+            self.waits
+                .clone_call(&self.handle, "sessions", rid, deadline, cancel, |handle| {
+                    handle.sessions()
+                })?;
+        Ok(sessions
             .into_iter()
             .filter(|session| seed_ids.contains(&session.nid))
             .filter(|session| matches!(session.state, radicle::node::State::Connected { .. }))
@@ -860,10 +892,33 @@ impl Network {
     /// Seed + fetch a repository, streaming [`Progress`] to `progress` and
     /// honoring `cancel`. Retry/timeout behavior comes from `policy`.
     ///
-    /// The per-peer fetch is a blocking node command that cannot be
-    /// interrupted mid-transfer, so cancellation is observed between
-    /// candidates and during handshake-retry backoff — prompt in practice
-    /// since a stuck peer sits in the backoff loop.
+    /// **Its budget,** `policy.overall_timeout`, starts with the call. Each
+    /// step that waits on the node's reactor (its seed, `seeds_for`,
+    /// `sessions` and each fetch) runs on a thread of its own, and is waited
+    /// for within what is left of it, as [`Embedded::connected_peers_within`]
+    /// and the others are waited for within their bounds. Past it, the clone
+    /// answers [`Error::Timeout`], whichever step it was at; with nothing
+    /// left, nothing more is sent to the node. So the caller's thread is
+    /// held for about `overall_timeout` at most, and the time its
+    /// `progress` takes.
+    ///
+    /// **A step it stops waiting for goes on:** heartwood can't withdraw a
+    /// command. A fetch heartwood queued, behind another of the same peer's
+    /// (one at a time per peer), or joined to one of the same repository
+    /// already running, is answered only once those end; a fetch running
+    /// goes on until heartwood's own timeout for it, which is never more
+    /// than what was left of the budget when it was sent, counted from when
+    /// it starts. Such a step stays listed in [`Embedded::waiting_on_node`]
+    /// until heartwood answers it, and may still change storage until then.
+    ///
+    /// **Its steps have a cap,** [`CLONE_WAIT_LIMIT`], apart from the other
+    /// calls': with that many of the clones' steps waiting, within their
+    /// budgets or past them, the next isn't sent, and the clone answers
+    /// [`Error::CloneBusy`] at once.
+    ///
+    /// **Cancel** is checked between steps, during handshake-retry backoff,
+    /// and every [`CANCEL_SLICE`] while a step waits on the node; the step
+    /// goes on in the background as above.
     pub fn clone_repo_with(
         &mut self,
         rid: RepoId,
@@ -889,10 +944,24 @@ impl Network {
         cancel: &CancelToken,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), Error> {
-        seed(&self.repositories, &mut self.handle, rid)?;
+        // The budget starts with the clone: every step that waits on the
+        // node waits within what is left of it. A budget too large to add to
+        // the current time has no end.
+        let deadline = Instant::now().checked_add(policy.overall_timeout);
+        let past = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+
+        self.seed(rid, deadline, cancel)?;
 
         // Try nodes that are known to seed this repo, preferring connected ones.
-        let seeds = self.handle.seeds_for(rid, [*self.profile.did()])?;
+        let namespace = *self.profile.did();
+        let seeds = self.waits.clone_call(
+            &self.handle,
+            "seeds_for",
+            rid,
+            deadline,
+            cancel,
+            move |mut handle| handle.seeds_for(rid, [namespace]),
+        )?;
         let (connected, disconnected) = seeds.partition();
         let mut candidates: Vec<_> = connected.into_iter().map(|seed| seed.nid).collect();
 
@@ -900,7 +969,7 @@ impl Network {
         // back to the effective seed book, but only to sessions that are
         // actually connected; an undialed seed would otherwise consume the
         // clone's retry budget while reporting "not connected".
-        let connected_sessions = self.connected_seed_ids()?;
+        let connected_sessions = self.connected_seed_ids(rid, deadline, cancel)?;
         for seed in self.seed_book.iter() {
             if connected_sessions.contains(&seed.nid()) && !candidates.contains(&seed.nid()) {
                 candidates.push(seed.nid());
@@ -933,14 +1002,13 @@ impl Network {
 
         let total = candidates.len();
         let mut last_err: Option<String> = None;
-        let deadline = Instant::now() + policy.overall_timeout;
 
         for (i, nid) in candidates.into_iter().enumerate() {
             let index = i + 1;
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if Instant::now() >= deadline {
+            if past() {
                 return Err(Error::Timeout(rid));
             }
             progress(Progress::Connecting {
@@ -953,12 +1021,6 @@ impl Network {
             let mut retries = 0u32;
             let mut announced_fetching = false;
             loop {
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                if Instant::now() >= deadline {
-                    return Err(Error::Timeout(rid));
-                }
                 // Emit "fetching" once per peer; the "not connected" retries
                 // below are handshake waiting, not repeated fetches.
                 if !announced_fetching {
@@ -970,7 +1032,20 @@ impl Network {
                     announced_fetching = true;
                 }
 
-                let outcome = self.handle.fetch(rid, nid, policy.peer_timeout, None);
+                // Taken before the call checks the deadline: a fetch it sends
+                // has a timeout above zero.
+                let timeout = match deadline {
+                    Some(deadline) => policy.attempt_timeout(deadline, Instant::now()),
+                    None => policy.peer_timeout,
+                };
+                let outcome = self.waits.clone_call(
+                    &self.handle,
+                    "fetch",
+                    rid,
+                    deadline,
+                    cancel,
+                    move |mut handle| Ok(handle.fetch(rid, nid, timeout, None)),
+                )?;
                 let reason = match outcome {
                     Ok(FetchResult::Success { .. }) => return Ok(()),
                     Ok(FetchResult::Failed { reason }) => reason,
@@ -983,7 +1058,7 @@ impl Network {
                 // retry the same peer with backoff up to the cap.
                 let retryable = reason.contains("not connected")
                     && retries < policy.max_retries_per_peer
-                    && Instant::now() + policy.backoff < deadline;
+                    && deadline.is_none_or(|deadline| Instant::now() + policy.backoff < deadline);
                 if retryable {
                     retries += 1;
                     if cancel_sleep(&policy.backoff, cancel) {
@@ -1001,17 +1076,47 @@ impl Network {
                 break;
             }
         }
+        // The last candidate failed as the budget ran out, or after it: a
+        // timeout, as at any other step.
+        if past() {
+            return Err(Error::Timeout(rid));
+        }
         Err(Error::FetchFailed(
             rid,
             last_err.unwrap_or_else(|| "no candidate succeeded".into()),
         ))
+    }
+
+    /// Seeds `rid` through the node, as [`seed`] does, for the clone of it:
+    /// its pass is held, on the call's thread, until the node answers, and
+    /// the call is waited for within what is left of the clone's budget
+    /// ([`Waits::clone_call`]).
+    fn seed(
+        &self,
+        rid: RepoId,
+        deadline: Option<Instant>,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        let pass = admit_seed(&self.repositories, rid)?;
+        self.waits.clone_call(
+            &self.handle,
+            "seed",
+            rid,
+            deadline,
+            cancel,
+            move |mut handle| {
+                let _pass = pass;
+                handle.seed(rid, Scope::All)
+            },
+        )?;
+        Ok(())
     }
 }
 
 /// Sleep for `dur` but wake early if cancellation is requested.
 /// Returns true if cancellation was observed.
 fn cancel_sleep(dur: &Duration, cancel: &CancelToken) -> bool {
-    let step = Duration::from_millis(50);
+    let step = CANCEL_SLICE;
     let end = Instant::now() + *dur;
     while Instant::now() < end {
         if cancel.is_cancelled() {
@@ -1309,6 +1414,7 @@ impl Embedded {
             handle: self.handle.clone(),
             seed_book: Arc::clone(&self.seed_book),
             repositories: self.repositories.clone(),
+            waits: self.waits.clone(),
         }
     }
 
@@ -1328,7 +1434,8 @@ impl Embedded {
         self.network().clone_repo(rid, timeout)
     }
 
-    /// Seed + fetch with streamed [`Progress`] and cancellation.
+    /// Seed + fetch with streamed [`Progress`] and cancellation
+    /// ([`Network::clone_repo_with`]).
     pub fn clone_repo_with(
         &self,
         rid: RepoId,
@@ -1363,6 +1470,11 @@ impl Embedded {
     /// ([`Error::NodeDeadline`]), which wait on in the background until the
     /// node answers or ends. A host that stops the node can name the calls a
     /// wedged node holds.
+    ///
+    /// The clones' steps are listed too ([`NodeWait::clone`]), those whose
+    /// clones stopped waiting at their budgets or their cancels among them
+    /// ([`Network::clone_repo_with`]). A clone's `fetch` past its caller is
+    /// no sign of a wedged reactor: heartwood answers it once the fetch ends.
     pub fn waiting_on_node(&self) -> Vec<NodeWait> {
         self.waits.waiting()
     }
@@ -3836,14 +3948,23 @@ fn seed(
     handle: &mut NodeHandle,
     rid: RepoId,
 ) -> Result<(), Error> {
-    let Some(_pass) = repositories.admit(rid, radicle::node::gate::Purpose::Mutate) else {
-        return Err(Error::Gated {
-            rid,
-            state: repositories.state(&rid),
-        });
-    };
+    let _pass = admit_seed(repositories, rid)?;
     handle.seed(rid, Scope::All)?;
     Ok(())
+}
+
+/// The repository gate's pass for a seed of `rid` ([`seed`]), or
+/// [`Error::Gated`].
+fn admit_seed(
+    repositories: &radicle::node::gate::RepoGate,
+    rid: RepoId,
+) -> Result<radicle::node::gate::Pass, Error> {
+    repositories
+        .admit(rid, radicle::node::gate::Purpose::Mutate)
+        .ok_or_else(|| Error::Gated {
+            rid,
+            state: repositories.state(&rid),
+        })
 }
 
 /// The node's repository gate when the host passes none
@@ -4216,6 +4337,36 @@ mod tests {
         let clone = t.clone();
         clone.cancel();
         assert!(t.is_cancelled(), "cancel must be visible across clones");
+    }
+
+    #[test]
+    fn an_attempt_never_runs_past_the_overall_budget() {
+        let p = FetchPolicy::from_timeout(Duration::from_secs(900));
+        let now = Instant::now();
+        // Early in the budget: the whole per-peer timeout.
+        assert_eq!(
+            p.attempt_timeout(now + Duration::from_secs(900), now),
+            Duration::from_secs(900)
+        );
+        // Late: only what is left.
+        assert_eq!(
+            p.attempt_timeout(now + Duration::from_secs(5), now),
+            Duration::from_secs(5)
+        );
+        // Past it: nothing.
+        assert_eq!(
+            p.attempt_timeout(now, now + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        // A per-peer timeout shorter than what is left is kept.
+        let short = FetchPolicy {
+            peer_timeout: Duration::from_secs(60),
+            ..FetchPolicy::default()
+        };
+        assert_eq!(
+            short.attempt_timeout(now + Duration::from_secs(100), now),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
