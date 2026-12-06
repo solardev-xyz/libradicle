@@ -14,6 +14,12 @@
 //! sent (`NodeBusy`). When the reactor comes back, it answers the calls left
 //! waiting, and they end.
 //!
+//! A clone's steps wait within its budget, from its start (libradicle #50):
+//! on a wedged reactor, a clone answers `Timeout` at its budget, its seed
+//! listed. At most `CLONE_WAIT_LIMIT` of the clones' calls wait at once, and
+//! a clone past those isn't sent (`CloneBusy`); the other calls keep every
+//! place of theirs meanwhile.
+//!
 //! The reactor is wedged through the node's dial gate, which it asks on its
 //! own thread before every dial: this test's gate doesn't return until the
 //! test lets it. The tests run one at a time, as they count the process's
@@ -28,7 +34,9 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use libradicle::{Embedded, Error, HostKey, Options, NODE_WAIT_LIMIT};
+use libradicle::{
+    CancelToken, Embedded, Error, FetchPolicy, HostKey, Options, CLONE_WAIT_LIMIT, NODE_WAIT_LIMIT,
+};
 use radicle::cob::issue::State as IssueState;
 use radicle::crypto::Signer as _;
 use radicle::git::raw as git2;
@@ -567,6 +575,139 @@ fn a_wedged_reactor_bounds_each_cob_changes_announcement() {
     assert!(!announced.closed);
     assert_eq!(announced.patch_comments, before.patch_comments + 2);
     assert!(node.waiting_on_node().is_empty());
+    dial.join()
+        .expect("the dial's thread")
+        .expect("a seed book report");
+
+    node.shutdown().expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_wedged_reactor_holds_a_clone_only_to_its_budget() {
+    let _turn = turn();
+    let home = home("waits-clones");
+    let gate = Arc::new(Wedge::default());
+    let node = start(&home, Arc::clone(&gate), RepoGate::new());
+    let rid = RepoId::from_str("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
+    let clone = |budget: Duration| {
+        node.clone_repo_with(
+            rid,
+            &FetchPolicy::from_timeout(budget),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+    };
+    let timed_out =
+        |answer: &Result<(), Error>| matches!(answer, Err(Error::Timeout(r)) if *r == rid);
+    let refused_at_cap = |answer: &Result<(), Error>| matches!(answer, Err(Error::CloneBusy { call: "seed", waiting }) if *waiting == CLONE_WAIT_LIMIT);
+
+    // The node answers while its reactor runs: nobody seeds it.
+    let answer = clone(SOON);
+    assert!(
+        matches!(answer, Err(Error::NoSeeds(r)) if r == rid),
+        "{answer:?}"
+    );
+    assert!(node.waiting_on_node().is_empty());
+
+    let dial = wedge(&node, &gate);
+
+    // The clone's seed is sent, and not answered: the clone answers at its
+    // budget, and its seed is listed, a clone's, overdue. On a thread, so
+    // that a clone that waited on would fail the test rather than hang it.
+    let bound = Duration::from_millis(300);
+    let (sent, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let asked = Instant::now();
+            let answer = clone(bound);
+            sent.send((answer, asked.elapsed())).unwrap();
+        });
+        let Ok((answer, took)) = answered.recv_timeout(SOON) else {
+            gate.let_go();
+            panic!("the clone didn't answer within {SOON:?}");
+        };
+        assert!(timed_out(&answer), "{answer:?}");
+        assert!(took >= bound && took < SOON, "{took:?}");
+    });
+    let waiting = node.waiting_on_node();
+    assert_eq!(listed(&node), [("seed", true)]);
+    assert!(waiting[0].clone, "{waiting:?}");
+
+    // Clones that all arrive at once, more than may wait: as many as there's
+    // room for are sent, and wait to their budgets; the rest aren't sent.
+    let room = CLONE_WAIT_LIMIT - node.waiting_on_node().len();
+    let callers = CLONE_WAIT_LIMIT + 4;
+    let burst = Duration::from_secs(2);
+    let start = Barrier::new(callers + 1);
+    let answers = std::thread::scope(|scope| {
+        let calls = (0..callers)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    let asked = Instant::now();
+                    let answer = clone(burst);
+                    (answer, asked.elapsed())
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("a caller"))
+            .collect::<Vec<_>>()
+    });
+    let sent = answers
+        .iter()
+        .filter(|(answer, took)| timed_out(answer) && *took >= burst)
+        .count();
+    let refused = answers
+        .iter()
+        .filter(|(answer, _)| refused_at_cap(answer))
+        .count();
+    assert_eq!((sent, refused), (room, callers - room), "{answers:?}");
+    let waiting = node.waiting_on_node();
+    assert_eq!(waiting.len(), CLONE_WAIT_LIMIT, "{waiting:?}");
+    assert!(
+        waiting
+            .iter()
+            .all(|wait| wait.call == "seed" && wait.overdue && wait.clone),
+        "{waiting:?}"
+    );
+
+    // The other calls keep every place of theirs: `NODE_WAIT_LIMIT` reads are
+    // sent, each to its bound, and only the next isn't.
+    let reads = std::thread::scope(|scope| {
+        let calls = (0..NODE_WAIT_LIMIT)
+            .map(|_| scope.spawn(|| node.connected_peers_within(bound)))
+            .collect::<Vec<_>>();
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("a reader"))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        reads.iter().all(|read| deadline(read, "sessions", bound)),
+        "{reads:?}"
+    );
+    let read = node.connected_peers_within(SOON);
+    assert!(busy(&read, "sessions"), "{read:?}");
+    assert_eq!(
+        node.waiting_on_node().len(),
+        CLONE_WAIT_LIMIT + NODE_WAIT_LIMIT
+    );
+    assert_eq!(helpers(&node), CLONE_WAIT_LIMIT + NODE_WAIT_LIMIT);
+
+    // The reactor comes back: it answers the calls left waiting, which end.
+    gate.let_go();
+    wait_for("end of the waiting calls", SOON, || {
+        node.waiting_on_node().is_empty() && helpers(&node) == 0
+    });
+    let answer = clone(SOON);
+    assert!(
+        matches!(answer, Err(Error::NoSeeds(r)) if r == rid),
+        "{answer:?}"
+    );
     dial.join()
         .expect("the dial's thread")
         .expect("a seed book report");

@@ -97,11 +97,42 @@ fn fail_next_wait(fault: WaitFault) {
     WAIT_FAULT.with(|next| next.set(Some(fault)));
 }
 
+/// What a test runs on a wait's own thread before it asks the node: a
+/// reactor slow to answer that call, or one that answers it only once the
+/// test lets it.
+pub(crate) type Stall = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    /// The stalls a test gives the next waits on the node made on its
+    /// thread, by the call's name.
+    static STALLS: RefCell<Vec<(&'static str, Stall)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The stall the test gives this wait, named `call`, if any, taken: each
+/// stalls one wait.
+pub(crate) fn stall(call: &str) -> Option<Stall> {
+    STALLS.with(|stalls| {
+        let mut stalls = stalls.borrow_mut();
+        let at = stalls.iter().position(|(name, _)| *name == call)?;
+        Some(stalls.remove(at).1)
+    })
+}
+
+/// Gives the next wait named `call` made on this thread `stall`.
+fn stall_next(call: &'static str, stall: impl FnOnce() + Send + 'static) {
+    STALLS.with(|stalls| stalls.borrow_mut().push((call, Box::new(stall))));
+}
+
 mod tests {
     use std::path::PathBuf;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::{Bounds, Embedded, Error, HostKey, Options, RepoId};
+    use crate::{
+        Bounds, Embedded, Error, FetchPolicy, HostKey, Options, Progress, RepoId, CANCEL_SLICE,
+        CLONE_WAIT_LIMIT, NODE_WAIT_LIMIT,
+    };
 
     struct Fixture {
         dir: PathBuf,
@@ -259,6 +290,385 @@ mod tests {
             .comment_issue_within(rid, &issue.to_string(), "Announced.", None, within)
             .expect("a comment, announced");
         assert!(f.node.waiting_on_node().is_empty());
+    }
+
+    /// How long a test waits, at most, for what it expects soon, and how
+    /// long a stall holds its call unless the test lets it go first: a
+    /// failing test answers, rather than hangs.
+    const SOON: Duration = Duration::from_secs(30);
+
+    /// What a clone may take past its budget: its last slice, and a slow
+    /// machine's scheduling.
+    const SLACK: Duration = Duration::from_secs(2);
+
+    /// A repository a clone asks for, which the node doesn't have. (For one
+    /// it has, the node lists itself among its seeds.)
+    fn wanted() -> RepoId {
+        "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5".parse().unwrap()
+    }
+
+    /// Puts a node into `f`'s routing table as one that seeds `rid`, as
+    /// gossip would: a clone's one candidate. It is never connected, so the
+    /// node answers a fetch from it at once, failed.
+    fn known_seeder(f: &Fixture, rid: RepoId) {
+        use radicle::crypto::Signer as _;
+        use radicle::node::address::Store as _;
+        use radicle::node::routing::Store as _;
+
+        let key = radicle::crypto::SigningKey::from_seed(radicle::crypto::Seed::new([9; 32]));
+        let nid = *key.public_key();
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let now = radicle::node::Timestamp::try_from(u64::try_from(millis).unwrap()).unwrap();
+        let mut db = f.node.profile.database_mut().unwrap();
+        db.insert(
+            &nid,
+            1,
+            radicle::node::Features::SEED,
+            &"seeder".parse().unwrap(),
+            0,
+            &radicle::node::UserAgent::default(),
+            now,
+            Vec::<radicle::node::KnownAddress>::new(),
+        )
+        .unwrap();
+        db.add_inventory([&rid], nid, now).unwrap();
+    }
+
+    /// A policy of `budget`, whose candidate fails at once: a peer "not
+    /// connected" isn't tried again.
+    fn policy(budget: Duration) -> FetchPolicy {
+        FetchPolicy {
+            overall_timeout: budget,
+            peer_timeout: Duration::from_secs(600),
+            max_retries_per_peer: 0,
+            backoff: Duration::from_millis(10),
+        }
+    }
+
+    /// Stalls that hold their calls until the test lets them go, or
+    /// [`SOON`].
+    #[derive(Clone, Default)]
+    struct Hold(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Hold {
+        /// A stall this holds.
+        fn stall(&self) -> impl FnOnce() + Send + 'static {
+            let hold = self.clone();
+            move || {
+                let (released, changed) = &*hold.0;
+                let _ = changed
+                    .wait_timeout_while(released.lock().unwrap(), SOON, |released| !*released)
+                    .unwrap();
+            }
+        }
+
+        fn release(&self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    /// The calls `node` lists as waiting: each one's name, whether it's
+    /// overdue, and whether a clone made it.
+    fn listed(node: &Embedded) -> Vec<(&'static str, bool, bool)> {
+        node.waiting_on_node()
+            .iter()
+            .map(|wait| (wait.call, wait.overdue, wait.clone))
+            .collect()
+    }
+
+    /// Waits up to [`SOON`] for `done`, or panics naming `what`.
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < SOON, "no {what} within {SOON:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn timed_out(cloned: &Result<(), Error>, rid: RepoId) -> bool {
+        matches!(cloned, Err(Error::Timeout(r)) if *r == rid)
+    }
+
+    // Review of libradicle #50, round 1: heartwood's fetch waits for its
+    // answer with no bound, and may be queued behind another fetch first.
+    // A fetch that the node doesn't answer holds the clone only to its
+    // budget: the clone answers `Timeout`, and the fetch is listed, overdue,
+    // until the node answers it.
+    #[test]
+    fn a_clone_whose_fetch_isnt_answered_times_out_at_its_budget() {
+        let f = fixture("rsfetch", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let hold = Hold::default();
+        stall_next("fetch", hold.stall());
+        let budget = Duration::from_millis(500);
+        let mut phases = Vec::new();
+        let started = Instant::now();
+        let cloned =
+            f.node
+                .clone_repo_with(rid, &policy(budget), &CancelToken::new(), &mut |event| {
+                    phases.push(event.phase())
+                });
+        let took = started.elapsed();
+        assert!(timed_out(&cloned, rid), "{cloned:?}");
+        assert!(took >= budget && took < budget + SLACK, "{took:?}");
+        assert_eq!(phases.last(), Some(&"failed"));
+        assert_eq!(listed(&f.node), [("fetch", true, true)]);
+        // The node answers it once it's let go, and it ends.
+        hold.release();
+        wait_for("end of the fetch", || f.node.waiting_on_node().is_empty());
+    }
+
+    // Review of libradicle #50, round 1: the budget starts with the clone,
+    // and bounds the steps before its fetches too. A clone held at its seed,
+    // at its look for seeds or at its look at the sessions answers
+    // `Timeout` at its budget. Nothing after that step is sent, and the
+    // step is listed, overdue, until the node answers it.
+    #[test]
+    fn a_clone_held_before_its_fetches_times_out_at_its_budget() {
+        let f = fixture("rsbefore", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let budget = Duration::from_millis(500);
+        let steps = ["seed", "seeds_for", "sessions", "fetch"];
+        for (at, step) in steps[..3].iter().enumerate() {
+            let hold = Hold::default();
+            stall_next(step, hold.stall());
+            // The steps after it note that they were sent.
+            for later in &steps[at + 1..] {
+                stall_next(later, || {});
+            }
+            let started = Instant::now();
+            let cloned =
+                f.node
+                    .clone_repo_with(rid, &policy(budget), &CancelToken::new(), &mut |_| {});
+            let took = started.elapsed();
+            assert!(timed_out(&cloned, rid), "{step}: {cloned:?}");
+            assert!(took >= budget && took < budget + SLACK, "{step}: {took:?}");
+            assert_eq!(listed(&f.node), [(*step, true, true)], "{step}");
+            for later in &steps[at + 1..] {
+                assert!(stall(later).is_some(), "{step}: {later} was sent");
+            }
+            hold.release();
+            wait_for("end of the step", || f.node.waiting_on_node().is_empty());
+        }
+    }
+
+    // Review of libradicle #50, round 1: the steps before the fetches count
+    // against the budget, each answered or not. Three that each take 40% of
+    // it leave the third past it: the clone answers `Timeout` there, and
+    // sends no fetch.
+    #[test]
+    fn a_clones_steps_before_its_fetches_share_its_budget() {
+        let f = fixture("rsshare", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let budget = Duration::from_millis(1500);
+        let step = budget * 2 / 5;
+        for slow in ["seed", "seeds_for", "sessions"] {
+            stall_next(slow, move || std::thread::sleep(step));
+        }
+        stall_next("fetch", || {});
+        let started = Instant::now();
+        let cloned = f
+            .node
+            .clone_repo_with(rid, &policy(budget), &CancelToken::new(), &mut |_| {});
+        let took = started.elapsed();
+        assert!(timed_out(&cloned, rid), "{cloned:?}");
+        assert!(took >= budget && took < budget + SLACK, "{took:?}");
+        assert_eq!(listed(&f.node), [("sessions", true, true)]);
+        assert!(stall("fetch").is_some(), "a fetch was sent");
+        wait_for("end of the look", || f.node.waiting_on_node().is_empty());
+    }
+
+    // Review of libradicle #50, round 1: with nothing left of the budget,
+    // no fetch is sent, not even one with no time: the clone answers
+    // `Timeout`. Here its progress takes the rest of its budget, the moment
+    // before its fetch.
+    #[test]
+    fn a_clone_with_nothing_left_sends_no_fetch() {
+        let f = fixture("rsnothing", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        stall_next("fetch", || {});
+        let budget = Duration::from_millis(500);
+        let started = Instant::now();
+        let cloned =
+            f.node
+                .clone_repo_with(rid, &policy(budget), &CancelToken::new(), &mut |event| {
+                    if let Progress::Fetching { .. } = event {
+                        std::thread::sleep(
+                            (budget + Duration::from_millis(50)).saturating_sub(started.elapsed()),
+                        );
+                    }
+                });
+        assert!(timed_out(&cloned, rid), "{cloned:?}");
+        assert!(stall("fetch").is_some(), "a fetch was sent");
+        assert!(f.node.waiting_on_node().is_empty());
+    }
+
+    // Review of libradicle #50, round 1: past the budget, the clone answers
+    // `Timeout` at whichever step it was, its last candidate's failure
+    // included. Within it, that failure is the clone's.
+    #[test]
+    fn a_clone_whose_last_candidate_fails_past_its_budget_times_out() {
+        let f = fixture("rslast", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let budget = Duration::from_millis(500);
+        let started = Instant::now();
+        let mut candidates = None;
+        let cloned =
+            f.node
+                .clone_repo_with(
+                    rid,
+                    &policy(budget),
+                    &CancelToken::new(),
+                    &mut |event| match event {
+                        Progress::Resolving { candidates: n } => candidates = Some(n),
+                        Progress::PeerFailed { .. } => std::thread::sleep(
+                            (budget + Duration::from_millis(50)).saturating_sub(started.elapsed()),
+                        ),
+                        _ => {}
+                    },
+                );
+        assert_eq!(candidates, Some(1));
+        assert!(timed_out(&cloned, rid), "{cloned:?}");
+        let failed = f
+            .node
+            .clone_repo_with(rid, &policy(SOON), &CancelToken::new(), &mut |_| {});
+        assert!(
+            matches!(&failed, Err(Error::FetchFailed(r, reason)) if *r == rid && reason.contains("not connected")),
+            "{failed:?}"
+        );
+    }
+
+    // Review of libradicle #50, round 1: a cancel while a fetch waits is
+    // noticed within a slice, not once the node answers. The fetch goes on,
+    // listed, until it does.
+    #[test]
+    fn a_clone_cancelled_while_its_fetch_waits_stops_within_a_slice() {
+        let f = fixture("rscancel", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let hold = Hold::default();
+        stall_next("fetch", hold.stall());
+        let cancel = CancelToken::new();
+        let after = Duration::from_millis(500);
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                cancel.cancel();
+            })
+        };
+        let mut phases = Vec::new();
+        let started = Instant::now();
+        let cloned = f
+            .node
+            .clone_repo_with(rid, &policy(SOON), &cancel, &mut |event| {
+                phases.push(event.phase())
+            });
+        let took = started.elapsed();
+        canceller.join().unwrap();
+        assert!(matches!(cloned, Err(Error::Cancelled)), "{cloned:?}");
+        assert!(
+            took >= after && took < after + CANCEL_SLICE + SLACK,
+            "{took:?}"
+        );
+        assert_eq!(phases.last(), Some(&"cancelled"));
+        assert_eq!(listed(&f.node), [("fetch", true, true)]);
+        hold.release();
+        wait_for("end of the fetch", || f.node.waiting_on_node().is_empty());
+    }
+
+    // Review of libradicle #50, round 1: the clones' calls have a cap of
+    // their own. With `CLONE_WAIT_LIMIT` fetches waiting, a clone sends
+    // nothing, and answers `CloneBusy` at once. The other calls keep every
+    // one of `NODE_WAIT_LIMIT`'s places meanwhile.
+    #[test]
+    fn a_clone_past_the_clones_cap_is_refused_and_the_reads_keep_their_places() {
+        let f = fixture("rscap", 0);
+        let rid = wanted();
+        known_seeder(&f, rid);
+        let (fetches, reads) = (Hold::default(), Hold::default());
+        let node = &f.node;
+        let count = |clone: bool| {
+            node.waiting_on_node()
+                .iter()
+                .filter(|wait| wait.clone == clone)
+                .count()
+        };
+        std::thread::scope(|scope| {
+            let clones = (0..CLONE_WAIT_LIMIT)
+                .map(|_| {
+                    let stall = fetches.stall();
+                    scope.spawn(move || {
+                        stall_next("fetch", stall);
+                        node.clone_repo_with(rid, &policy(SOON), &CancelToken::new(), &mut |_| {})
+                    })
+                })
+                .collect::<Vec<_>>();
+            wait_for("full list of fetches", || count(true) == CLONE_WAIT_LIMIT);
+
+            // One more clone: refused at its first step, nothing sent.
+            stall_next("seed", || {});
+            let started = Instant::now();
+            let refused =
+                node.clone_repo_with(rid, &policy(SOON), &CancelToken::new(), &mut |_| {});
+            assert!(started.elapsed() < SLACK);
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::CloneBusy {
+                        call: "seed",
+                        waiting: CLONE_WAIT_LIMIT
+                    })
+                ),
+                "{refused:?}"
+            );
+            assert!(stall("seed").is_some(), "the seed was sent");
+
+            // The reads: as many as `NODE_WAIT_LIMIT` wait at once, and the
+            // next isn't sent.
+            let waiting = (0..NODE_WAIT_LIMIT)
+                .map(|_| {
+                    let stall = reads.stall();
+                    scope.spawn(move || {
+                        stall_next("sessions", stall);
+                        node.connected_peers_within(SOON)
+                    })
+                })
+                .collect::<Vec<_>>();
+            wait_for("full list of reads", || count(false) == NODE_WAIT_LIMIT);
+            let busy = node.connected_peers_within(SOON);
+            assert!(
+                matches!(
+                    busy,
+                    Err(Error::NodeBusy {
+                        call: "sessions",
+                        waiting: NODE_WAIT_LIMIT
+                    })
+                ),
+                "{busy:?}"
+            );
+            assert_eq!(count(true), CLONE_WAIT_LIMIT);
+
+            reads.release();
+            for read in waiting {
+                assert_eq!(read.join().unwrap().expect("an answer"), 0);
+            }
+            fetches.release();
+            for clone in clones {
+                let cloned = clone.join().unwrap();
+                assert!(matches!(cloned, Err(Error::FetchFailed(..))), "{cloned:?}");
+            }
+        });
+        wait_for("end of the calls", || f.node.waiting_on_node().is_empty());
     }
 
     // Review of libradicle #8, round 2: with no room left for a repository,
