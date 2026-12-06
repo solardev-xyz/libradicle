@@ -154,11 +154,12 @@ fn parse_rid(rid: &str) -> std::result::Result<radicle::identity::RepoId, String
     rid.parse().map_err(|e| format!("invalid RID {rid:?}: {e}"))
 }
 
-/// The options `start` gives the node: `config.json`'s routing. In this
-/// crate's tests, the hermetic guard's instead, checked before the node
-/// starts, so that a test through `start` never reaches the network
-/// (`tests/common/hermetic.rs`), as in the UniFFI binding.
-fn node_options(home: String, alias: String) -> Options {
+/// The options `start` gives the node: `config.json`'s routing, and
+/// `isolated` as the host asked. In this crate's tests, the hermetic guard's
+/// routing instead, checked before the node starts, so that a test through
+/// `start` never reaches the network (`tests/common/hermetic.rs`), as in the
+/// UniFFI binding.
+fn node_options(home: String, alias: String, isolated: bool) -> Options {
     let opts = Options {
         home: home.into(),
         alias,
@@ -167,7 +168,7 @@ fn node_options(home: String, alias: String) -> Options {
         routing: None,
         seeding_policy: None,
         inventory: None,
-        isolated: false,
+        isolated,
         repositories: None,
     };
     #[cfg(test)]
@@ -193,13 +194,22 @@ fn node_options(home: String, alias: String) -> Options {
 
 /// Start the embedded node with a profile at `home`. Resolves to
 /// `{"did": "..."}` once the node thread is up.
+///
+/// `isolated`, optional and `false` when absent or `null`, starts a node that
+/// reaches no one (`Options::isolated`). Its gate refuses every dial, a
+/// `connectSeeds` among them, before any socket or name lookup. It takes no
+/// bootstrap node or shipped seed into its address book, and listens nowhere.
+/// A profile's empty `preferredSeeds` doesn't do that: on the main network
+/// a dynamic peer set takes the shipped seed book. A static peer set dials
+/// only what `config.json` names.
 #[napi]
-pub fn start(home: String, alias: String) -> AsyncTask<BlockingJson> {
-    blocking(move || start_json(home, alias))
+pub fn start(home: String, alias: String, isolated: Option<bool>) -> AsyncTask<BlockingJson> {
+    let isolated = isolated.unwrap_or(false);
+    blocking(move || start_json(home, alias, isolated))
 }
 
-fn start_json(home: String, alias: String) -> String {
-    start_node(|| Embedded::start(node_options(home, alias)))
+fn start_json(home: String, alias: String, isolated: bool) -> String {
+    start_node(|| Embedded::start(node_options(home, alias, isolated)))
 }
 
 /// Concurrently bootstrap from the effective seed book. The response retains
@@ -809,7 +819,7 @@ mod tests {
         // written for it.
         let home = temp_home("lr-napi-start");
         let home_str = home.to_str().expect("utf-8 temp dir").to_owned();
-        let invalid = start_json(home_str.clone(), "invalid alias".into());
+        let invalid = start_json(home_str.clone(), "invalid alias".into(), false);
         assert!(error_of(&invalid).contains("alias"), "{invalid}");
         assert!(NODE.lock().is_ok(), "NODE is not poisoned");
         assert!(!home.join("config.json").exists());
@@ -823,7 +833,8 @@ mod tests {
         )
         .unwrap();
         let started: serde_json::Value =
-            serde_json::from_str(&start_json(home_str.clone(), "ValidAlias".into())).unwrap();
+            serde_json::from_str(&start_json(home_str.clone(), "ValidAlias".into(), false))
+                .unwrap();
         assert!(
             started["did"].as_str().unwrap().starts_with("did:key:"),
             "{started}"
@@ -839,6 +850,47 @@ mod tests {
 
         assert_eq!(shutdown_json(None), r#"{"ok":true}"#);
         assert!(NODE.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&home);
+
+        // `isolated` reaches the node. The home is a fresh profile's, the main
+        // network with a dynamic peer set and no preferred seed, whose seed
+        // book is the shipped seeds. The node dials none of them, each dial
+        // refused at its gate, and takes none of them, nor Iris and Rosa,
+        // into its address book. Started without `isolated`, heartwood's
+        // bootstrap would ask the hermetic gate for a name and end this test
+        // process.
+        let home = temp_home("lr-napi-isolated");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"preferredSeeds":[],"node":{"alias":"Isolated","network":"main","peers":{"type":"dynamic"}}}"#,
+        )
+        .unwrap();
+        let home_str = home.to_str().expect("utf-8 temp dir").to_owned();
+        let started: serde_json::Value =
+            serde_json::from_str(&start_json(home_str, "Isolated".into(), true)).unwrap();
+        assert!(started["did"].is_string(), "{started}");
+        let report = with_node(|node| {
+            let report = node
+                .connect_seed_book(std::time::Duration::from_secs(10))
+                .expect("a seed book report");
+            format!(
+                "{} attempted, {} connected, {} failed",
+                report.attempted,
+                report.connected,
+                report.failures.len()
+            )
+        });
+        assert_eq!(report, "14 attempted, 0 connected, 14 failed");
+        {
+            use radicle::node::address::Store as _;
+            let book = radicle::profile::Home::new(&home)
+                .unwrap()
+                .addresses(Default::default())
+                .unwrap();
+            assert!(book.is_empty().unwrap(), "{} node(s)", book.len().unwrap());
+        }
+        assert_eq!(shutdown_json(None), r#"{"ok":true}"#);
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -118,10 +118,11 @@ fn parse_rid(rid: &str) -> std::result::Result<radicle::identity::RepoId, String
 }
 
 /// The options `start` and `start_with_key` give the node: `config.json`'s
-/// routing. In this crate's tests, the hermetic guard's instead, checked
-/// before the node starts, so that a test through the exported starts never
-/// reaches the network (`tests/common/hermetic.rs`).
-fn node_options(home: String, alias: String) -> Options {
+/// routing, and `isolated` as the host asked. In this crate's tests, the
+/// hermetic guard's routing instead, checked before the node starts, so that
+/// a test through the exported starts never reaches the network
+/// (`tests/common/hermetic.rs`).
+fn node_options(home: String, alias: String, isolated: bool) -> Options {
     let opts = Options {
         home: home.into(),
         alias,
@@ -130,7 +131,7 @@ fn node_options(home: String, alias: String) -> Options {
         routing: None,
         seeding_policy: None,
         inventory: None,
-        isolated: false,
+        isolated,
         repositories: None,
     };
     #[cfg(test)]
@@ -155,9 +156,17 @@ fn node_options(home: String, alias: String) -> Options {
 }
 
 /// Start the embedded node with a profile at `home`. `{"did": "..."}` on success.
-#[uniffi::export]
-pub fn start(home: String, alias: String) -> String {
-    start_node(|| Embedded::start(node_options(home, alias)))
+///
+/// `isolated`, `false` by default, starts a node that reaches no one
+/// (`Options::isolated`). Its gate refuses every dial, a `connect_seeds`
+/// among them, before any socket or name lookup. It takes no bootstrap node
+/// or shipped seed into its address book, and listens nowhere. A profile's
+/// empty `preferredSeeds` doesn't do that: on the main network a dynamic
+/// peer set takes the shipped seed book. A static peer set dials only what
+/// `config.json` names.
+#[uniffi::export(default(isolated = false))]
+pub fn start(home: String, alias: String, isolated: bool) -> String {
+    start_node(|| Embedded::start(node_options(home, alias, isolated)))
 }
 
 /// Start the embedded node as `secret_key`, an identity the host keeps
@@ -169,14 +178,16 @@ pub fn start(home: String, alias: String) -> String {
 /// and the buffer UniFFI copied it through are *not* wiped here — the host
 /// must clear its own array after the call and should keep the key out of
 /// long-lived managed objects.
-#[uniffi::export]
-pub fn start_with_key(home: String, alias: String, secret_key: Vec<u8>) -> String {
+///
+/// `isolated` is as [`start`]'s.
+#[uniffi::export(default(isolated = false))]
+pub fn start_with_key(home: String, alias: String, secret_key: Vec<u8>, isolated: bool) -> String {
     let mut secret_key = secret_key;
     let key = libradicle::HostKey::from_bytes(&mut secret_key);
     let Some(key) = key else {
         return err_json("secret key must be 32 bytes");
     };
-    start_node(move || Embedded::start_with_key(node_options(home, alias), key))
+    start_node(move || Embedded::start_with_key(node_options(home, alias, isolated), key))
 }
 
 /// Concurrently bootstrap from the effective seed book. The response retains
@@ -760,9 +771,9 @@ mod tests {
         // and nothing is written for it.
         let home = temp_home("lr-uniffi-start");
         let home_str = home.to_str().expect("utf-8 temp dir").to_owned();
-        let invalid = start(home_str.clone(), "invalid alias".into());
+        let invalid = start(home_str.clone(), "invalid alias".into(), false);
         assert!(error_of(&invalid).contains("alias"), "{invalid}");
-        let invalid = start_with_key(home_str.clone(), "invalid alias".into(), vec![7; 32]);
+        let invalid = start_with_key(home_str.clone(), "invalid alias".into(), vec![7; 32], false);
         assert!(error_of(&invalid).contains("alias"), "{invalid}");
         assert!(NODE.lock().is_ok(), "NODE is not poisoned");
         assert!(!home.join("config.json").exists());
@@ -773,6 +784,7 @@ mod tests {
             home_str.clone(),
             "HostKey".into(),
             vec![7; 32],
+            false,
         ))
         .unwrap();
         assert!(
@@ -792,10 +804,12 @@ mod tests {
 
         let home = temp_home("lr-uniffi-start-own");
         let home_str = home.to_str().expect("utf-8 temp dir").to_owned();
-        assert!(error_of(&start(home_str.clone(), "invalid alias".into())).contains("alias"));
+        assert!(
+            error_of(&start(home_str.clone(), "invalid alias".into(), false)).contains("alias")
+        );
         quiet_config(&home, "ValidAlias");
         let started: serde_json::Value =
-            serde_json::from_str(&start(home_str.clone(), "ValidAlias".into())).unwrap();
+            serde_json::from_str(&start(home_str.clone(), "ValidAlias".into(), false)).unwrap();
         assert!(
             started["did"].as_str().unwrap().starts_with("did:key:"),
             "{started}"
@@ -803,6 +817,47 @@ mod tests {
         assert!(identity().contains("ValidAlias"), "{}", identity());
         assert_eq!(shutdown(None), r#"{"ok":true}"#);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `isolated` reaches the node, through both starts. The home is a fresh
+    /// profile's, the main network with a dynamic peer set and no preferred
+    /// seed, whose seed book is the shipped seeds. `connect_seeds` dials none
+    /// of them, each refused at the node's gate, and the address book takes
+    /// none of them, nor Iris and Rosa. Started without `isolated`,
+    /// heartwood's bootstrap would ask the hermetic gate for a name and end
+    /// this test process.
+    #[test]
+    fn an_isolated_start_dials_none_of_the_shipped_seeds() {
+        use radicle::node::address::Store as _;
+
+        let _serial = node_tests();
+        for with_key in [false, true] {
+            let home = temp_home("lr-uniffi-isolated");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(
+                home.join("config.json"),
+                r#"{"preferredSeeds":[],"node":{"alias":"Isolated","network":"main","peers":{"type":"dynamic"}}}"#,
+            )
+            .unwrap();
+            let home_str = home.to_str().expect("utf-8 temp dir").to_owned();
+            let started = if with_key {
+                start_with_key(home_str, "Isolated".into(), vec![9; 32], true)
+            } else {
+                start(home_str, "Isolated".into(), true)
+            };
+            assert!(started.contains("did"), "{started}");
+            let report: serde_json::Value = serde_json::from_str(&connect_seeds(10_000)).unwrap();
+            assert_eq!(report["attempted"], 14, "{report}");
+            assert_eq!(report["connected"], 0, "{report}");
+            assert_eq!(report["failures"].as_array().unwrap().len(), 14, "{report}");
+            let book = radicle::profile::Home::new(&home)
+                .unwrap()
+                .addresses(Default::default())
+                .unwrap();
+            assert!(book.is_empty().unwrap(), "{} node(s)", book.len().unwrap());
+            assert_eq!(shutdown(None), r#"{"ok":true}"#);
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     /// R-18: the reads a host calls are bounded. A started node (dialing
@@ -861,7 +916,7 @@ mod tests {
         repo.set_head("refs/heads/main").unwrap();
         let head = parent.unwrap().to_string();
 
-        let started = start(home.to_str().unwrap().into(), "bounded".into());
+        let started = start(home.to_str().unwrap().into(), "bounded".into(), false);
         assert!(started.contains("did:key:"), "{started}");
         let imported: serde_json::Value = serde_json::from_str(&import_repo(
             work.to_str().unwrap().into(),
@@ -980,7 +1035,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(start(home, "child".into()).contains("did"));
+        assert!(start(home, "child".into(), false).contains("did"));
         // The gate ends the process long before this.
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -1071,7 +1126,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(2_500));
         assert!(NODE.lock().unwrap().is_some(), "the node is kept");
         let home_str = home.to_str().unwrap().to_owned();
-        assert!(start(home_str.clone(), "uniffi".into()).contains("node already started"));
+        assert!(start(home_str.clone(), "uniffi".into(), false).contains("node already started"));
 
         {
             gate.state.lock().unwrap().1 = true;
@@ -1087,7 +1142,7 @@ mod tests {
             r#"{"preferredSeeds":[],"node":{"alias":"uniffi","network":"test","peers":{"type":"static"},"connect":[]}}"#,
         )
         .unwrap();
-        assert!(start(home_str, "uniffi".into()).contains("did"));
+        assert!(start(home_str, "uniffi".into(), false).contains("did"));
         assert_eq!(shutdown(None), r#"{"ok":true}"#);
         let _ = std::fs::remove_dir_all(&home);
     }

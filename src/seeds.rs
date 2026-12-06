@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 use radicle::node::address::{KnownAddress, Source, Store as _};
-use radicle::node::config::{ConnectAddress, Network};
+use radicle::node::config::{ConnectAddress, Network, PeerConfig};
 use radicle::node::{Address, Alias, Features, NodeId, UserAgent};
 use radicle::profile::Profile;
 
@@ -139,9 +139,13 @@ fn successful_history(profile: &Profile) -> BTreeMap<NodeId, u64> {
 }
 
 /// Whether `profile`'s node takes the shipped seeds: they are seeds of the
-/// main network, and a node on any other reaches none of them.
+/// main network, and a node on any other reaches none of them. A static peer
+/// set takes none either. It says "my configured peers alone", which is why
+/// heartwood gives it no bootstrap nodes, so its seed book is its
+/// `preferredSeeds` and nothing more. A fresh profile's peer set is dynamic.
 fn ships(profile: &Profile) -> bool {
     profile.config.node.network == Network::Main
+        && matches!(profile.config.node.peers, PeerConfig::Dynamic)
 }
 
 /// Merge explicit user preferences with the device's successful seed history
@@ -149,15 +153,17 @@ fn ships(profile: &Profile) -> bool {
 /// are recognized by node ID and therefore do not jump to the front merely
 /// because an older Heartwood wrote them into a new profile.
 ///
-/// The shipped prior is the main network's: a profile on another network
-/// gets its preferred seeds alone.
+/// The shipped prior is for a profile on the main network with a dynamic
+/// peer set, heartwood's default ([`ships`]). Any other profile, on another
+/// network or with a static peer set, gets its preferred seeds alone.
 ///
 /// An empty `preferredSeeds` takes the shipped prior too. Heartwood writes
 /// none into a new profile since 5790e319 ("radicle/config: Do not populate
 /// `preferred_seeds`"), and a profile without the key reads as empty, so an
 /// empty list no longer says anything a host meant: it is every fresh home.
-/// A host asks for a node that reaches no one with `Options::isolated`, whose
-/// gate refuses every dial of this book and which installs none of it.
+/// A profile that is to dial only what it names sets a static peer set. A
+/// host that wants a node reaching no one at all sets `Options::isolated`,
+/// whose gate refuses every dial of this book and which installs none of it.
 pub(crate) fn effective(profile: &Profile) -> Result<Vec<Candidate>, Error> {
     let mut shipped = if ships(profile) {
         shipped()?
@@ -210,7 +216,7 @@ pub(crate) fn effective(profile: &Profile) -> Result<Vec<Candidate>, Error> {
 /// after `Runtime::init` has created the database but before `Runtime::run`
 /// starts, so the insert cannot race the node thread.
 pub(crate) fn install(profile: &Profile) -> Result<(), Error> {
-    // The main network's seeds, for a node on the main network alone.
+    // The main network's seeds, for a dynamic main-network profile alone.
     if !ships(profile) {
         return Ok(());
     }
@@ -273,8 +279,116 @@ pub(crate) fn install(profile: &Profile) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::str::FromStr as _;
 
-    use super::{shipped, IRIS, ROSA, SHIPPED};
+    use radicle::node::config::{ConnectAddress, Network, PeerConfig};
+    use radicle::node::{Address, NodeId};
+    use radicle::profile::{Home, Profile};
+
+    use super::{effective, shipped, IRIS, ROSA, SHIPPED};
+
+    /// A preferred seed at a loopback address.
+    const PREFERRED: &str = "z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw@127.0.0.1:1";
+
+    /// The node IDs of `profile`'s seed book, in its order, once its
+    /// `config.json` says `network`, `peers` and `preferred`. No node runs,
+    /// so nothing dials, and the book is exactly `effective`'s.
+    fn book(name: &str, network: Network, peers: PeerConfig, preferred: &[&str]) -> Vec<String> {
+        use radicle::crypto::Seed;
+
+        let dir = std::env::temp_dir().join(format!("lr-seeds-unit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = Home::new(&dir).expect("home");
+        let mut profile = Profile::init(
+            home,
+            "seeds".parse().expect("alias"),
+            None,
+            Seed::new([3; Seed::BYTES]),
+        )
+        .expect("profile");
+        profile.config.node.network = network;
+        profile.config.node.peers = peers;
+        profile.config.preferred_seeds = preferred.iter().map(|seed| connect(seed)).collect();
+        let book = effective(&profile)
+            .expect("seed book")
+            .into_iter()
+            .map(|candidate| candidate.nid().to_string())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        book
+    }
+
+    /// `nid@host:port` as a `config.json` entry.
+    fn connect(seed: &str) -> ConnectAddress {
+        let (nid, addr) = seed.split_once('@').expect("nid@address");
+        ConnectAddress::from((
+            NodeId::from_str(nid).expect("node ID"),
+            Address::from_str(addr).expect("address"),
+        ))
+    }
+
+    fn shipped_nids() -> Vec<String> {
+        shipped()
+            .expect("shipped seed book")
+            .into_iter()
+            .map(|candidate| candidate.nid().to_string())
+            .collect()
+    }
+
+    fn preferred_nid() -> String {
+        PREFERRED.split('@').next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_dynamic_main_network_profile_with_no_preferred_seed_gets_the_shipped_book() {
+        let book = book("dyn-none", Network::Main, PeerConfig::Dynamic, &[]);
+        assert_eq!(book, shipped_nids());
+    }
+
+    #[test]
+    fn a_dynamic_main_network_profile_gets_its_preferred_seeds_then_the_shipped_book() {
+        let book = book("dyn-one", Network::Main, PeerConfig::Dynamic, &[PREFERRED]);
+        let mut expected = vec![preferred_nid()];
+        expected.extend(shipped_nids());
+        assert_eq!(book, expected);
+    }
+
+    #[test]
+    fn a_static_peer_set_gets_its_preferred_seeds_alone() {
+        assert!(book("static-none", Network::Main, PeerConfig::Static, &[]).is_empty());
+        assert_eq!(
+            book(
+                "static-one",
+                Network::Main,
+                PeerConfig::Static,
+                &[PREFERRED]
+            ),
+            vec![preferred_nid()]
+        );
+    }
+
+    #[test]
+    fn another_network_gets_its_preferred_seeds_alone() {
+        assert!(book("test-none", Network::Test, PeerConfig::Dynamic, &[]).is_empty());
+        assert_eq!(
+            book("test-one", Network::Test, PeerConfig::Dynamic, &[PREFERRED]),
+            vec![preferred_nid()]
+        );
+    }
+
+    #[test]
+    fn preferred_iris_and_rosa_keep_their_shipped_places() {
+        // As an older heartwood wrote every new profile's.
+        let iris = format!("{IRIS}@iris.radicle.network:8776");
+        let rosa = format!("{ROSA}@rosa.radicle.network:8776");
+        let book = book(
+            "iris-rosa",
+            Network::Main,
+            PeerConfig::Dynamic,
+            &[&iris, &rosa],
+        );
+        assert_eq!(book, shipped_nids());
+    }
 
     #[test]
     fn shipped_book_is_valid_unique_and_dns_only() {

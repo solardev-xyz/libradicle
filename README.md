@@ -60,10 +60,13 @@ Cold starts merge explicit user seeds with a shipped, independents-first
 timeout and stop pulling new candidates when four connections stand. Successful
 outcomes are retained by Heartwood's local `node.db`, so later starts promote
 the seeds that work from that device's network position. The shipped book is
-the main network's: a profile on another network gets its preferred seeds
-alone. An empty `preferredSeeds`, which is what Heartwood writes into a new
-profile, takes the shipped book too; a host that wants a node reaching no one
-sets `Options::isolated`.
+for a main-network profile with a dynamic peer set, Heartwood's default. A
+profile on another network, or with a static peer set (`"peers": {"type":
+"static"}`), gets its preferred seeds alone. An empty `preferredSeeds`, which
+is what Heartwood writes into a new profile, takes the shipped book too. A
+host that wants a node reaching no one at all sets `Options::isolated`. The
+napi and UniFFI `start` take it as an optional last argument, `false` by
+default.
 
 `cloneRepoWithProgress(rid, timeoutMs, cb)` pushes one JSON progress event
 per phase to a `(event: string) => void` callback (via a napi
