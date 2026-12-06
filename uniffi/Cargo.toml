@@ -18,7 +18,7 @@ crate-type = ["lib", "staticlib"]
 
 [dependencies]
 libradicle = { path = ".." }
-radicle = { git = "https://github.com/solardev-xyz/heartwood", rev = "2124367be0bcfc8fc718e050a6fad439aa9c2f53" }
+radicle = { git = "https://github.com/solardev-xyz/heartwood", rev = "b52de82de955611c2404769c471075f73b563195" }
 serde_json = "1"
 uniffi = "0.32"
 
