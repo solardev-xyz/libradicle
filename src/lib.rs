@@ -422,8 +422,10 @@ impl Progress {
 #[derive(Debug, Clone)]
 pub struct FetchPolicy {
     /// Overall wall-clock budget for the whole clone across all candidates.
+    /// No attempt outlasts it: each one gets [`Self::attempt_timeout`].
     pub overall_timeout: Duration,
-    /// Per-attempt timeout handed to the node's fetch command.
+    /// Per-attempt timeout handed to the node's fetch command, cut to what
+    /// is left of the overall budget ([`Self::attempt_timeout`]).
     pub peer_timeout: Duration,
     /// Retries per candidate while its session is still coming up
     /// ("not connected"); other failures advance immediately.
@@ -444,6 +446,16 @@ impl Default for FetchPolicy {
 }
 
 impl FetchPolicy {
+    /// The timeout for an attempt started at `now` in a clone whose overall
+    /// budget ends at `deadline`: `peer_timeout`, or what is left of the
+    /// budget if that is shorter. Without the cut, an attempt started just
+    /// before the deadline could run a whole `peer_timeout` past it, and the
+    /// caller's thread with it (the node's fetch can't be cancelled).
+    pub fn attempt_timeout(&self, deadline: Instant, now: Instant) -> Duration {
+        self.peer_timeout
+            .min(deadline.saturating_duration_since(now))
+    }
+
     /// Policy from a single overall timeout, keeping sensible defaults for
     /// the rest (used by the legacy `clone_repo(rid, timeout)` entry point).
     pub fn from_timeout(timeout: Duration) -> Self {
@@ -970,7 +982,8 @@ impl Network {
                     announced_fetching = true;
                 }
 
-                let outcome = self.handle.fetch(rid, nid, policy.peer_timeout, None);
+                let timeout = policy.attempt_timeout(deadline, Instant::now());
+                let outcome = self.handle.fetch(rid, nid, timeout, None);
                 let reason = match outcome {
                     Ok(FetchResult::Success { .. }) => return Ok(()),
                     Ok(FetchResult::Failed { reason }) => reason,
@@ -4216,6 +4229,36 @@ mod tests {
         let clone = t.clone();
         clone.cancel();
         assert!(t.is_cancelled(), "cancel must be visible across clones");
+    }
+
+    #[test]
+    fn an_attempt_never_runs_past_the_overall_budget() {
+        let p = FetchPolicy::from_timeout(Duration::from_secs(900));
+        let now = Instant::now();
+        // Early in the budget: the whole per-peer timeout.
+        assert_eq!(
+            p.attempt_timeout(now + Duration::from_secs(900), now),
+            Duration::from_secs(900)
+        );
+        // Late: only what is left.
+        assert_eq!(
+            p.attempt_timeout(now + Duration::from_secs(5), now),
+            Duration::from_secs(5)
+        );
+        // Past it: nothing.
+        assert_eq!(
+            p.attempt_timeout(now, now + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        // A per-peer timeout shorter than what is left is kept.
+        let short = FetchPolicy {
+            peer_timeout: Duration::from_secs(60),
+            ..FetchPolicy::default()
+        };
+        assert_eq!(
+            short.attempt_timeout(now + Duration::from_secs(100), now),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
