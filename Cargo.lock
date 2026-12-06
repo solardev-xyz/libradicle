@@ -2082,6 +2082,7 @@ dependencies = [
  "log",
  "radicle",
  "radicle-node",
+ "radicle-protocol",
  "radicle-signals",
  "radicle-surf",
  "serde",

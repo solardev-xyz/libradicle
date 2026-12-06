@@ -53,6 +53,9 @@ no-spawn = ["radicle-node/serve-in-process", "radicle-node/no-gc"]
 [dev-dependencies]
 anyhow = "1"
 env_logger = "0.11"
+## tests/gossip_burst_stop.rs: the node announcements a local peer replays,
+## written into its gossip store. Already in the graph, as radicle-node's.
+radicle-protocol = { git = "https://github.com/solardev-xyz/heartwood", rev = "4d348eb203ee717ef32f3a781abbe2bc21add0ec" }
 
 [profile.release]
 lto = "thin"
