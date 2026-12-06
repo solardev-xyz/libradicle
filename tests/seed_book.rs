@@ -8,6 +8,9 @@
 //!
 //! Every node here dials through a gate that refuses every target and
 //! resolves no name, so a dial fails before any socket or DNS query.
+//! Refusing a name takes the gate a while, as a lookup does, so that a
+//! dynamic node's own dials of its address book are in flight as the pass
+//! dials: Windows runners' timing alone made that a coin toss.
 
 mod common;
 
@@ -19,9 +22,16 @@ use std::time::Duration;
 use libradicle::{Embedded, HostKey, Options};
 use radicle::node::address::Store as _;
 
-/// A gate that refuses every target and resolves no name.
+/// A gate that refuses every target and resolves no name, the name after
+/// [`REFUSAL`].
 #[derive(Debug)]
 struct Refusing;
+
+/// How long [`Refusing`] takes to refuse a name. On Linux, 50 ms made every
+/// dynamic test here count seeds connected that weren't, before
+/// `connect_seed_book` waited for the node's own dials (libradicle #48's
+/// Windows runs); 5 ms, some.
+const REFUSAL: Duration = Duration::from_millis(50);
 
 impl radicle::node::dial::Gate for Refusing {
     fn allows(&self, _: &radicle::node::Address, _: &std::net::SocketAddr) -> bool {
@@ -29,6 +39,7 @@ impl radicle::node::dial::Gate for Refusing {
     }
 
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        std::thread::sleep(REFUSAL);
         Err(std::io::ErrorKind::PermissionDenied.into())
     }
 }
@@ -117,6 +128,12 @@ fn seed_book(node: &Embedded) -> usize {
 /// pass made was refused, and the shipped seeds are in the address book
 /// (`seeds::install`, before the node runs). `seeds::effective`'s unit
 /// tests pin the book itself.
+///
+/// A seed the node itself began to dial after the pass looked at its
+/// sessions is one heartwood answers the pass's dial of as connected, at
+/// once; the pass waits for that dial instead, which the gate refuses too
+/// (libradicle's `dial_seed`). Before it did, Windows runs counted up to
+/// four such seeds connected.
 fn dynamic_book(node: &Embedded, home: &Path) {
     let report = node
         .connect_seed_book(Duration::from_secs(10))

@@ -600,6 +600,90 @@ impl CobTable {
 /// `core.maxTreeDepth` is 4096.
 pub const MAX_TREE_DEPTH: usize = 4096;
 
+/// Dials `candidate`, persistently, and answers once its session is
+/// connected, or with why it isn't, within `timeout`.
+///
+/// Heartwood answers a dial of a peer that has a session already as
+/// connected, whatever the session's state: one whose own dial is still in
+/// flight, its name being resolved or its handshake under way, is answered
+/// [`ConnectResult::Connected`] at once (its `ConnectError::SessionExists`
+/// emits `PeerConnected`). A node with a dynamic peer set dials its address
+/// book on its own, the seed book's seeds among them, so a pass can ask for
+/// a seed whose session the node opened after the pass looked at its
+/// sessions. That answer is taken only once the session is connected; until
+/// then, the dial in flight is waited for, and its failure is this dial's.
+fn dial_seed(
+    handle: &mut NodeHandle,
+    candidate: &seeds::Candidate,
+    timeout: Duration,
+) -> Result<(), String> {
+    use radicle::node::events::Event;
+    use radicle::node::State;
+
+    let deadline = Instant::now().checked_add(timeout);
+    let nid = candidate.nid();
+    let opts = ConnectOptions {
+        persistent: true,
+        timeout,
+    };
+    match handle.connect(nid, candidate.address.addr.clone(), opts) {
+        Ok(ConnectResult::Connected) => {}
+        Ok(ConnectResult::Disconnected { reason }) => return Err(reason),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut events = None;
+    loop {
+        let state = handle
+            .sessions()
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .find(|session| session.nid == nid)
+            .map(|session| session.state);
+        match state {
+            Some(State::Connected { .. }) => return Ok(()),
+            Some(State::Initial | State::Attempted) => {}
+            // Its dial failed, or its connection closed, since the answer.
+            Some(State::Disconnected { .. }) | None => {
+                return Err("its session ended before it connected".to_owned())
+            }
+        }
+        // Subscribed, then looked at again: an outcome before the
+        // subscription is in the session's state, and one after it is in
+        // the feed.
+        let Some(feed) = &events else {
+            events = Some(handle.events());
+            continue;
+        };
+        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let outcome = feed.wait(
+            |event| match event {
+                Event::PeerConnected { nid: peer } if *peer == nid => Some(None),
+                Event::PeerDisconnected { nid: peer, reason } if *peer == nid => {
+                    Some(Some(reason.clone()))
+                }
+                _ => None,
+            },
+            remaining,
+        );
+        match outcome {
+            // Connected, perhaps: heartwood answers another dial of a
+            // session in flight with this too. The state says.
+            Ok(None) => {}
+            Ok(Some(reason)) => return Err(reason),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "its session was still connecting after {timeout:?}"
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the node's events ended".to_owned())
+            }
+        }
+    }
+}
+
 impl Network {
     fn connected_seed_ids(&mut self) -> Result<HashSet<NodeId>, Error> {
         let seed_ids = self
@@ -618,11 +702,12 @@ impl Network {
     }
 
     /// Dial the device-ranked seed book with bounded concurrency. Each dial
-    /// gets at most five seconds; the pass returns as soon as four seed
-    /// sessions stand, while already in-flight attempts finish in the
-    /// background and Heartwood maintains persistent successes. A seed whose
-    /// session is disconnected, waiting out Heartwood's reconnection delay,
-    /// is dialled now.
+    /// gets at most five seconds; the pass returns as soon as four seeds are
+    /// connected, while already in-flight attempts finish in the background
+    /// and Heartwood maintains persistent successes. A seed whose session is
+    /// disconnected, waiting out Heartwood's reconnection delay, is dialled
+    /// now; one the node itself began to dial since the pass looked counts
+    /// once its dial connects, and fails with it ([`dial_seed`]).
     pub fn connect_seed_book(&mut self, timeout: Duration) -> Result<SeedConnectReport, Error> {
         struct DialResult {
             candidate: seeds::Candidate,
@@ -700,25 +785,20 @@ impl Network {
                         if remaining.is_zero() {
                             break;
                         }
-                        let opts = ConnectOptions {
-                            persistent: true,
-                            timeout: remaining.min(Duration::from_secs(5)),
-                        };
-                        let result = handle.connect(
-                            candidate.address.id,
-                            candidate.address.addr.clone(),
-                            opts,
+                        let result = dial_seed(
+                            &mut handle,
+                            &candidate,
+                            remaining.min(Duration::from_secs(5)),
                         );
                         let error = match result {
-                            Ok(ConnectResult::Connected) => {
+                            Ok(()) => {
                                 let ready = successes.fetch_add(1, Ordering::AcqRel) + 1;
                                 if ready >= target {
                                     stop.store(true, Ordering::Release);
                                 }
                                 None
                             }
-                            Ok(ConnectResult::Disconnected { reason }) => Some(reason),
-                            Err(err) => Some(err.to_string()),
+                            Err(reason) => Some(reason),
                         };
                         if send.send(DialResult { candidate, error }).is_err() {
                             break;
@@ -4264,6 +4344,131 @@ mod tests {
             }
             Ok(vec![])
         }
+    }
+
+    #[test]
+    // libradicle #48's Windows runs: heartwood answers a dial of a peer whose
+    // own dial is in flight as connected, and a seed book pass counted such
+    // a seed connected, though its dial then failed. The pass's dial now
+    // waits for the dial in flight, and fails with it.
+    fn a_seed_whose_dial_is_in_flight_is_not_connected_until_it_connects() {
+        use radicle::crypto::Signer as _;
+        use radicle::node::{Address, ConnectOptions, Handle as _};
+        use std::str::FromStr as _;
+
+        let home = std::env::temp_dir().join(format!("radunit-in-flight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // A static peer set and no seed: the node dials nobody on its own.
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"preferredSeeds":[],"node":{"alias":"unit","network":"test","peers":{"type":"static"},"connect":[]}}"#,
+        )
+        .unwrap();
+        let gate = std::sync::Arc::new(Held::default());
+        let opts = super::Options {
+            home: home.clone(),
+            alias: "unit".into(),
+            listen: vec![],
+            control_socket: false,
+            routing: Some(super::Routing {
+                proxy: None,
+                onion: radicle::node::config::AddressConfig::Drop,
+                gate: super::hermetic::wrapping(gate.clone()),
+            }),
+            seeding_policy: None,
+            inventory: None,
+            isolated: false,
+            repositories: None,
+        };
+        super::hermetic::check(
+            &opts.home,
+            opts.isolated,
+            &opts.listen,
+            Some((None, &radicle::node::config::AddressConfig::Drop)),
+        );
+        let mut bytes = vec![13u8; 32];
+        let key = super::HostKey::from_bytes(&mut bytes).expect("32 bytes");
+        let node = super::Embedded::start_with_key(opts, key).expect("start");
+
+        let seed = *radicle::crypto::SigningKey::from_seed(radicle::crypto::Seed::new([7; 32]))
+            .public_key();
+        let addr = Address::from_str("held.test:8776").unwrap();
+        let candidate = super::seeds::Candidate {
+            alias: "held".into(),
+            address: (seed, addr.clone()).into(),
+        };
+
+        // A dial of the seed that isn't the pass's, as a dynamic node's own
+        // dials of its address book are, held at its name lookup: its
+        // session is connecting.
+        let other = {
+            let mut handle = node.handle.clone();
+            let opts = ConnectOptions {
+                persistent: false,
+                timeout: Duration::from_secs(30),
+            };
+            std::thread::spawn(move || handle.connect(seed, addr, opts))
+        };
+        gate.wait_for_a_lookup();
+
+        // The pass's dial of the seed, which heartwood answers as connected.
+        let pass = {
+            let mut handle = node.handle.clone();
+            std::thread::spawn(move || {
+                super::dial_seed(&mut handle, &candidate, Duration::from_secs(30))
+            })
+        };
+        // The node has had the pass's dial, persistent, while the other
+        // dial's lookup is held.
+        let handle = node.handle.clone();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !handle
+            .config()
+            .unwrap()
+            .connect
+            .iter()
+            .any(|peer| peer.id == seed)
+        {
+            assert!(Instant::now() < deadline, "the node never had the dial");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let in_flight = handle
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.nid == seed)
+            .map(|session| session.state);
+        assert!(
+            matches!(
+                in_flight,
+                Some(radicle::node::State::Initial | radicle::node::State::Attempted)
+            ),
+            "{in_flight:?}"
+        );
+
+        // The lookup answers no address: the dial in flight fails, and with
+        // it the pass's.
+        gate.release();
+        let dialled = pass.join().unwrap();
+        assert!(dialled.is_err(), "{dialled:?}");
+        // Heartwood's answer to the pass's dial is an event, which every
+        // dial of the seed waiting on the node hears: the other one, a plain
+        // `connect`, took it for connected too, before its own dial failed.
+        let _ = other.join().unwrap();
+        let state = handle
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.nid == seed)
+            .map(|session| session.state);
+        assert!(
+            !matches!(state, Some(radicle::node::State::Connected { .. })),
+            "{state:?}"
+        );
+
+        node.shutdown().expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A node of a fresh home under /tmp, whose one name lookup `gate`
