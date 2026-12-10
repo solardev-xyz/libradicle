@@ -647,8 +647,10 @@ pub const MAX_TREE_DEPTH: usize = 4096;
 /// on; and this dial's own subscription can end the same way. Either is taken
 /// as no answer: the session's state answers instead, and is waited for on a
 /// new subscription within what is left of `timeout`. The dial counts as
-/// connected only once the state says so. A node that has stopped can't be
-/// asked its sessions, and that fails the dial.
+/// connected only once the state says so; a session still connecting at the
+/// deadline isn't, and isn't subscribed to again, however many subscriptions
+/// a run of bursts has dropped. A node that has stopped can't be asked its
+/// sessions, and that fails the dial.
 fn dial_seed(
     handle: &mut NodeHandle,
     candidate: &seeds::Candidate,
@@ -666,6 +668,7 @@ fn dial_seed(
         persistent: true,
         timeout,
     };
+    let still_connecting = || format!("its session was still connecting after {timeout:?}");
     let answer = handle.connect(nid, candidate.address.addr.clone(), opts);
     #[cfg(test)]
     seams::connect_answered(&answer);
@@ -693,6 +696,17 @@ fn dial_seed(
                 return Err("its session ended before it connected".to_owned())
             }
         }
+        // Still connecting at its deadline: that is the answer, whatever
+        // became of its subscriptions. The deadline is checked here, on each
+        // look at the state, not only by the feed's wait: a dropped feed is
+        // subscribed to again before the next wait, and a run of bursts can
+        // drop each new one before it is read.
+        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if remaining.is_zero() {
+            return Err(still_connecting());
+        }
         // Subscribed, then looked at again: an outcome before the
         // subscription is in the session's state, and one after it is in
         // the feed.
@@ -702,9 +716,6 @@ fn dial_seed(
             seams::subscribed();
             continue;
         };
-        let remaining = deadline.map_or(Duration::MAX, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
         let outcome = feed.wait(
             |event| match event {
                 Event::PeerConnected { nid: peer } if *peer == nid => Some(None),
@@ -720,15 +731,15 @@ fn dial_seed(
             // session in flight with this too. The state says.
             Ok(None) => {}
             Ok(Some(reason)) => return Err(reason),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(format!(
-                    "its session was still connecting after {timeout:?}"
-                ))
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(still_connecting()),
             // Dropped as full, as `connect`'s can be, or ended with the node:
             // the state is looked at again, and subscribed to again while it
             // is connecting.
-            Err(mpsc::RecvTimeoutError::Disconnected) => events = None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                #[cfg(test)]
+                seams::feed_ended();
+                events = None;
+            }
         }
     }
 }
