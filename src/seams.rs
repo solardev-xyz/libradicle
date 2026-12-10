@@ -1,6 +1,8 @@
 //! Test observation seams for the bounded walks: counters the walks bump,
-//! and a hook that cancels a walk's token where a test asks. Test builds
-//! only, and per thread: a test reads what its own calls did.
+//! and a hook that cancels a walk's token where a test asks. And for the
+//! seed dials: hooks as a dial starts and as it subscribes, and what
+//! heartwood's `connect` answered it. Test builds only, and per thread: a
+//! test reads what its own calls did.
 
 use std::cell::{Cell, RefCell};
 use std::thread::LocalKey;
@@ -121,6 +123,65 @@ pub(crate) fn stall(call: &str) -> Option<Stall> {
 /// Gives the next wait named `call` made on this thread `stall`.
 fn stall_next(call: &'static str, stall: impl FnOnce() + Send + 'static) {
     STALLS.with(|stalls| stalls.borrow_mut().push((call, Box::new(stall))));
+}
+
+/// What heartwood's `connect` answered a seed dial ([`crate::dial_seed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectAnswer {
+    Connected,
+    Disconnected(String),
+    /// Its subscription ended before the dial's outcome came: "command
+    /// channel is not connected".
+    ChannelDisconnected,
+    Other(String),
+}
+
+type Hook = RefCell<Option<Box<dyn FnMut()>>>;
+
+thread_local! {
+    /// What a test runs as a seed dial starts on its thread, before the
+    /// dial's deadline is set.
+    static DIALING: Hook = const { RefCell::new(None) };
+    /// What a test runs each time a seed dial on its thread has subscribed
+    /// to the node's events, before it reads them.
+    static SUBSCRIBED: Hook = const { RefCell::new(None) };
+    /// What `connect` answered the last seed dial made on this thread.
+    static CONNECT_ANSWER: RefCell<Option<ConnectAnswer>> = const { RefCell::new(None) };
+}
+
+fn run(hook: &'static LocalKey<Hook>) {
+    hook.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+/// Runs the test's hook, if any, as a seed dial starts.
+pub(crate) fn dialing() {
+    run(&DIALING);
+}
+
+/// Runs the test's hook, if any, once a seed dial has subscribed to the
+/// node's events.
+pub(crate) fn subscribed() {
+    run(&SUBSCRIBED);
+}
+
+/// Keeps what `connect` answered a seed dial, for the test to read.
+pub(crate) fn connect_answered(
+    answer: &Result<radicle::node::ConnectResult, radicle_node::runtime::handle::Error>,
+) {
+    use radicle::node::ConnectResult;
+    use radicle_node::runtime::handle::Error;
+
+    let answer = match answer {
+        Ok(ConnectResult::Connected) => ConnectAnswer::Connected,
+        Ok(ConnectResult::Disconnected { reason }) => ConnectAnswer::Disconnected(reason.clone()),
+        Err(Error::ChannelDisconnected) => ConnectAnswer::ChannelDisconnected,
+        Err(err) => ConnectAnswer::Other(err.to_string()),
+    };
+    CONNECT_ANSWER.with(|last| *last.borrow_mut() = Some(answer));
 }
 
 mod tests {
@@ -971,5 +1032,646 @@ mod tests {
             println!("peak growth: {grew}");
             println!("control growth: {control}");
         }
+    }
+}
+
+/// libradicle #52: seed dials whose subscriptions to the node's events
+/// heartwood's emitter drops, full, during a gossip burst.
+///
+/// The burst is a relay's replay of two announcements it holds, as a fresh
+/// node's first peers replay theirs: a seed's node announcement, then another
+/// seed's inventory, empty. The node knows that other seed, and
+/// [`ROUTES`] repositories it seeds, so the inventory drops each of them from
+/// its routing table, and emits a `SeedDropped` for each: more events than a
+/// subscription holds (`MAX_PENDING_EVENTS`), in one call of the emitter. A
+/// subscription that isn't read while they are emitted ends.
+///
+/// The node's gate holds its reactor at the node announcement's address,
+/// which it checks as it takes it into its address book: the inventory is
+/// handled once the gate lets it go, in the same turn, before the reactor
+/// reads its commands. So a dial subscribed by then, waiting for the
+/// reactor's answer to a command, is sure to lose its subscription:
+/// - **in heartwood's `connect`**, which subscribes, then waits for the
+///   reactor's look at the sessions before it reads anything. The dials are
+///   let go while the gate holds the reactor, and given
+///   [`SUBSCRIBE_WITHIN`] to subscribe; each checks that `connect` answered
+///   `ChannelDisconnected`, so a dial late to subscribe fails the test rather
+///   than pass it without the burst;
+/// - **in the dial's own wait** ([`crate::dial_seed`]), which the test holds
+///   on its thread once it has subscribed, until the burst is over.
+mod dial {
+    use std::collections::HashMap;
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::{Path, PathBuf};
+    use std::str::FromStr as _;
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use radicle::crypto::{Seed, Signer as _, SigningKey};
+    use radicle::node::events::MAX_PENDING_EVENTS;
+    use radicle::node::{
+        Address, Alias, ConnectOptions, Features, Handle as _, NodeId, State, Timestamp, UserAgent,
+    };
+
+    use super::*;
+    use crate::{seeds, Embedded, HostKey, Options, RepoId};
+
+    /// The repositories the empty inventory drops from the node's routing
+    /// table, each an event: more than a subscription holds.
+    const ROUTES: usize = MAX_PENDING_EVENTS + 1_000;
+    /// The port of the address the node's reactor is held at.
+    const HOLD_PORT: u16 = 1;
+    /// How long the dials have, once let go while the reactor is held, to
+    /// subscribe in heartwood's `connect`.
+    const SUBSCRIBE_WITHIN: Duration = Duration::from_millis(1_500);
+    /// The budget of the dial still connecting at its deadline.
+    const STILL_CONNECTING: Duration = Duration::from_secs(6);
+    /// How long the test waits for any one step.
+    const STEP: Duration = Duration::from_secs(60);
+
+    /// The node's gate: it holds the reactor at [`HOLD_PORT`]'s address until
+    /// let go, and holds each name's lookup until the name is answered, or
+    /// until the end.
+    #[derive(Debug, Default)]
+    struct Gate {
+        state: Mutex<Gated>,
+        changed: Condvar,
+    }
+
+    #[derive(Debug, Default)]
+    struct Gated {
+        /// Whether the reactor is held.
+        held: bool,
+        /// Whether the hold is let go.
+        released: bool,
+        /// The names looked up.
+        asked: Vec<String>,
+        /// The names answered, and their answers.
+        answers: HashMap<String, Vec<SocketAddr>>,
+        /// Whether every lookup still held is answered with no address.
+        ended: bool,
+    }
+
+    impl Gate {
+        fn change(&self, change: impl FnOnce(&mut Gated)) {
+            change(&mut self.state.lock().unwrap());
+            self.changed.notify_all();
+        }
+
+        fn wait(&self, what: &str, until: impl Fn(&Gated) -> bool) {
+            let deadline = Instant::now() + STEP;
+            let mut state = self.state.lock().unwrap();
+            while !until(&state) {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| panic!("{what}: not within {STEP:?}"));
+                state = self.changed.wait_timeout(state, left).unwrap().0;
+            }
+        }
+    }
+
+    impl radicle::node::dial::Gate for Gate {
+        fn allows(&self, _: &Address, addr: &SocketAddr) -> bool {
+            if addr.port() != HOLD_PORT {
+                return true;
+            }
+            self.change(|state| state.held = true);
+            let mut state = self.state.lock().unwrap();
+            while !state.released {
+                state = self.changed.wait(state).unwrap();
+            }
+            false
+        }
+
+        fn resolve(&self, host: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
+            self.change(|state| state.asked.push(host.to_owned()));
+            let mut state = self.state.lock().unwrap();
+            loop {
+                if let Some(answer) = state.answers.get(host) {
+                    return Ok(answer.clone());
+                }
+                if state.ended {
+                    return Ok(vec![]);
+                }
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        fn resolve_timeout(&self) -> Duration {
+            Duration::from_secs(600)
+        }
+    }
+
+    /// Lets go of whatever the gate still holds, as the test ends, however
+    /// it ends: the nodes then stop.
+    struct Release(Arc<Gate>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.change(|state| {
+                state.released = true;
+                state.ended = true;
+            });
+        }
+    }
+
+    /// A one-way gate for the dials' threads.
+    #[derive(Clone, Default)]
+    struct Latch(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Latch {
+        fn open(&self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+
+        fn wait(&self) {
+            let deadline = Instant::now() + STEP;
+            let mut open = self.0 .0.lock().unwrap();
+            while !*open {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("the latch never opened");
+                open = self.0 .1.wait_timeout(open, left).unwrap().0;
+            }
+        }
+    }
+
+    fn signer(byte: u8) -> SigningKey {
+        SigningKey::from_seed(Seed::new([byte; 32]))
+    }
+
+    fn nid(byte: u8) -> NodeId {
+        *signer(byte).public_key()
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// A free port on loopback, nobody listening on it.
+    fn free() -> SocketAddr {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// A fresh home on the test network, with a static peer set and no seed.
+    fn home(name: &str, relay: bool) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("rd52-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let relay = if relay { "always" } else { "never" };
+        std::fs::write(
+            home.join("config.json"),
+            format!(
+                r#"{{"preferredSeeds":[],"node":{{"alias":"{name}","network":"test","relay":"{relay}","connect":[],"peers":{{"type":"static"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        home
+    }
+
+    fn start(home: &Path, key: u8, listen: Vec<SocketAddr>, gate: Option<Arc<Gate>>) -> Embedded {
+        let opts = Options {
+            home: home.to_path_buf(),
+            alias: "rd52".into(),
+            listen,
+            control_socket: false,
+            routing: Some(crate::Routing {
+                proxy: None,
+                onion: radicle::node::config::AddressConfig::Drop,
+                gate: match gate {
+                    Some(gate) => crate::hermetic::wrapping(gate),
+                    None => crate::hermetic::gate(),
+                },
+            }),
+            seeding_policy: None,
+            inventory: None,
+            isolated: false,
+            repositories: None,
+        };
+        crate::hermetic::check(
+            &opts.home,
+            opts.isolated,
+            &opts.listen,
+            Some((None, &radicle::node::config::AddressConfig::Drop)),
+        );
+        let mut bytes = vec![key; 32];
+        Embedded::start_with_key(opts, HostKey::from_bytes(&mut bytes).expect("32 bytes"))
+            .expect("start")
+    }
+
+    /// Writes into the database of the node on `home`, before it starts:
+    /// `seed`, a seed it knows, and [`ROUTES`] repositories `seed` seeds.
+    fn known_routes(home: &Path, seed: NodeId) {
+        use radicle::node::address::Store as _;
+        use radicle::node::routing::Store as _;
+
+        let home = radicle::profile::Home::new(home).unwrap();
+        let mut db = home.database_mut(Default::default()).unwrap();
+        let at = Timestamp::try_from(now() - 60_000).unwrap();
+        db.insert(
+            &seed,
+            radicle::node::PROTOCOL_VERSION,
+            Features::SEED,
+            &Alias::new("seeder"),
+            0,
+            &UserAgent::default(),
+            at,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let rids = (0..ROUTES as u64)
+            .map(|i| {
+                let mut bytes = [0xab; 20];
+                bytes[..8].copy_from_slice(&i.to_be_bytes());
+                RepoId::from(git2::Oid::from_bytes(&bytes).unwrap())
+            })
+            .collect::<Vec<_>>();
+        db.add_inventory(rids.iter(), seed, at).unwrap();
+    }
+
+    /// The number of repositories `seed` seeds, as the node on `home` has it.
+    fn routes(home: &Path, seed: &NodeId) -> usize {
+        use radicle::node::routing::Store as _;
+
+        let home = radicle::profile::Home::new(home).unwrap();
+        let db = home.database(Default::default()).unwrap();
+        db.get_inventory(seed).unwrap().len()
+    }
+
+    /// Writes into the gossip store of the relay on `home`, before it starts,
+    /// as if it had them from others: `hold`'s node announcement, as a seed
+    /// at [`HOLD_PORT`]'s address, then `seed`'s inventory, empty.
+    fn burst(home: &Path, hold: &SigningKey, seed: &SigningKey) {
+        use radicle_protocol::service::gossip::Store as _;
+        use radicle_protocol::service::message::{
+            InventoryAnnouncement, Message, NodeAnnouncement,
+        };
+
+        let home = radicle::profile::Home::new(home).unwrap();
+        let mut db = home.database_mut(Default::default()).unwrap();
+        let addresses: Vec<Address> = vec![SocketAddr::from(([127, 0, 0, 1], HOLD_PORT)).into()];
+        let node = NodeAnnouncement {
+            version: radicle::node::PROTOCOL_VERSION,
+            features: Features::SEED,
+            timestamp: Timestamp::try_from(now() - 2_000).unwrap(),
+            alias: Alias::new("hold"),
+            addresses: addresses.try_into().unwrap(),
+            nonce: 0,
+            agent: UserAgent::default(),
+        }
+        .solve(0)
+        .unwrap();
+        let inventory = InventoryAnnouncement {
+            inventory: Vec::<RepoId>::new().try_into().unwrap(),
+            timestamp: Timestamp::try_from(now() - 1_000).unwrap(),
+        };
+        for message in [
+            Message::node(node, hold),
+            Message::inventory(inventory, seed),
+        ] {
+            let Message::Announcement(announcement) = message else {
+                unreachable!("an announcement");
+            };
+            assert!(db
+                .announced(&announcement.node, &announcement)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    fn candidate(nid: NodeId, addr: &str) -> seeds::Candidate {
+        seeds::Candidate {
+            alias: "rd52".into(),
+            address: (nid, Address::from_str(addr).unwrap()).into(),
+        }
+    }
+
+    /// A seed dial's outcome, what `connect` answered it, and how long it
+    /// took from its start.
+    #[derive(Debug)]
+    struct Dialled {
+        result: Result<(), String>,
+        answer: Option<ConnectAnswer>,
+        took: Duration,
+    }
+
+    /// Dials `candidate` from `node`, on a thread of its own, with `dialing`
+    /// and `subscribed` as its hooks.
+    fn dial(
+        node: &Embedded,
+        candidate: seeds::Candidate,
+        timeout: Duration,
+        mut dialing: impl FnMut() + Send + 'static,
+        subscribed: impl FnMut() + Send + 'static,
+    ) -> JoinHandle<Dialled> {
+        let mut handle = node.handle.clone();
+        std::thread::spawn(move || {
+            let started = std::rc::Rc::new(std::cell::Cell::new(None));
+            let at = started.clone();
+            DIALING.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    dialing();
+                    at.set(Some(Instant::now()));
+                }))
+            });
+            SUBSCRIBED.with(|hook| *hook.borrow_mut() = Some(Box::new(subscribed)));
+            let result = crate::dial_seed(&mut handle, &candidate, timeout);
+            Dialled {
+                result,
+                answer: CONNECT_ANSWER.with(|answer| answer.borrow_mut().take()),
+                took: started.get().expect("the dial started").elapsed(),
+            }
+        })
+    }
+
+    fn state(node: &Embedded, seed: NodeId) -> Option<State> {
+        node.handle
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .find(|session| session.nid == seed)
+            .map(|session| session.state)
+    }
+
+    #[test]
+    // libradicle #52: a fresh node's first gossip burst overflows heartwood's
+    // event emitter, which drops the subscriptions of the dials waiting on
+    // the node. Each dial answers from the node's sessions instead: connected
+    // only once its session is, failed when its dial fails, and not connected
+    // when its dial is still connecting at its deadline. Before, `connect`'s
+    // dropped subscription failed the dial with "command channel is not
+    // connected", and the dial's own with "the node's events ended", while
+    // the dial went on.
+    fn dials_whose_subscriptions_a_burst_drops_answer_from_the_sessions() {
+        let (relay_key, seed_key, other_key, refused_key, held_key, node_key) =
+            (61, 62, 63, 64, 65, 13);
+        let (hold_key, seeder_key) = (66, 67);
+
+        let relay_addr = free();
+        let relay_home = home("relay", true);
+        burst(&relay_home, &signer(hold_key), &signer(seeder_key));
+        let relay = start(&relay_home, relay_key, vec![relay_addr], None);
+        let seed_addr = free();
+        let seed_home = home("seed", false);
+        let seed = start(&seed_home, seed_key, vec![seed_addr], None);
+        let other_addr = free();
+        let other_home = home("other", false);
+        let other = start(&other_home, other_key, vec![other_addr], None);
+
+        let node_home = home("node", false);
+        known_routes(&node_home, nid(seeder_key));
+        let gate = Arc::new(Gate::default());
+        let release = Release(gate.clone());
+        let node = start(&node_home, node_key, vec![], Some(gate.clone()));
+        assert_eq!(routes(&node_home, &nid(seeder_key)), ROUTES);
+
+        // The other seed's session is in flight: a dial of its name, not the
+        // test's, held at its lookup.
+        let other_name = format!("other.test:{}", other_addr.port());
+        let in_flight = {
+            let mut handle = node.handle.clone();
+            let addr = Address::from_str(&other_name).unwrap();
+            std::thread::spawn(move || {
+                handle.connect(
+                    nid(other_key),
+                    addr,
+                    ConnectOptions {
+                        persistent: false,
+                        timeout: STEP,
+                    },
+                )
+            })
+        };
+        gate.wait("the other seed's lookup", |state| {
+            state.asked.iter().any(|name| name == "other.test")
+        });
+
+        // A dial of it, which `connect` answers connected at once, as
+        // heartwood answers a dial of a session in flight: it waits on its
+        // own subscription, held unread on its thread from then on.
+        let (subscriptions, subscribed) = mpsc::channel();
+        let unread = Latch::default();
+        let waiting = {
+            let unread = unread.clone();
+            let mut count = 0;
+            dial(
+                &node,
+                candidate(nid(other_key), &other_name),
+                STEP,
+                || {},
+                move || {
+                    count += 1;
+                    subscriptions.send(count).ok();
+                    if count == 1 {
+                        unread.wait();
+                    }
+                },
+            )
+        };
+        if let Err(e) = subscribed.recv_timeout(STEP) {
+            panic!(
+                "the waiting dial never subscribed ({e:?}): {:?}",
+                waiting.join()
+            );
+        }
+
+        // Three dials, each held as it starts: one of a seed that listens,
+        // one of an address nobody listens at, and one whose lookup is held
+        // past its deadline.
+        let (parked, at_start) = mpsc::channel();
+        let go = Latch::default();
+        let held = |parked: &mpsc::Sender<()>| {
+            let (parked, go) = (parked.clone(), go.clone());
+            move || {
+                parked.send(()).ok();
+                go.wait();
+            }
+        };
+        let connects = dial(
+            &node,
+            candidate(nid(seed_key), &seed_addr.to_string()),
+            STEP,
+            held(&parked),
+            || {},
+        );
+        let fails = dial(
+            &node,
+            candidate(nid(refused_key), &free().to_string()),
+            STEP,
+            held(&parked),
+            || {},
+        );
+        let still = dial(
+            &node,
+            candidate(nid(held_key), "held.test:8776"),
+            STILL_CONNECTING,
+            held(&parked),
+            || {},
+        );
+        for _ in 0..3 {
+            at_start.recv_timeout(STEP).expect("a dial started");
+        }
+
+        // The node connects to the relay, which replays the burst: the
+        // reactor is held at its first announcement. The three dials go on
+        // into `connect`, which subscribes and waits for the reactor.
+        let relayed = {
+            let mut handle = node.handle.clone();
+            std::thread::spawn(move || {
+                handle.connect(
+                    nid(relay_key),
+                    relay_addr.into(),
+                    ConnectOptions {
+                        persistent: false,
+                        timeout: STEP,
+                    },
+                )
+            })
+        };
+        gate.wait("the hold", |state| state.held);
+        go.open();
+        std::thread::sleep(SUBSCRIBE_WITHIN);
+        gate.change(|state| state.released = true);
+
+        // The burst: the routes are dropped, and the reactor has emitted
+        // their events once it answers.
+        let deadline = Instant::now() + STEP;
+        while routes(&node_home, &nid(seeder_key)) != 0 {
+            assert!(Instant::now() < deadline, "the burst never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state(&node, nid(seed_key));
+
+        // `connect` answered each of the three dials `ChannelDisconnected`:
+        // their subscriptions were dropped. Each answers from the sessions.
+        let connected = connects.join().unwrap();
+        assert_eq!(
+            connected.answer,
+            Some(ConnectAnswer::ChannelDisconnected),
+            "{connected:?}"
+        );
+        assert_eq!(connected.result, Ok(()), "{connected:?}");
+        assert!(
+            matches!(state(&node, nid(seed_key)), Some(State::Connected { .. })),
+            "{:?}",
+            state(&node, nid(seed_key))
+        );
+
+        let failed = fails.join().unwrap();
+        assert_eq!(
+            failed.answer,
+            Some(ConnectAnswer::ChannelDisconnected),
+            "{failed:?}"
+        );
+        assert!(failed.result.is_err(), "{failed:?}");
+
+        let timed_out = still.join().unwrap();
+        assert_eq!(
+            timed_out.answer,
+            Some(ConnectAnswer::ChannelDisconnected),
+            "{timed_out:?}"
+        );
+        assert!(
+            timed_out
+                .result
+                .as_ref()
+                .is_err_and(|reason| reason.contains("still connecting")),
+            "{timed_out:?}"
+        );
+        // At its deadline, not past it: what was left of its budget once
+        // `connect` answered.
+        assert!(
+            timed_out.took >= STILL_CONNECTING
+                && timed_out.took < STILL_CONNECTING + Duration::from_millis(750),
+            "{timed_out:?}"
+        );
+        assert!(
+            !matches!(state(&node, nid(held_key)), Some(State::Connected { .. })),
+            "{:?}",
+            state(&node, nid(held_key))
+        );
+
+        // The waiting dial's own subscription was dropped too: it subscribes
+        // again, and answers once its seed's lookup is answered and its
+        // session connects.
+        unread.open();
+        if let Err(e) = subscribed.recv_timeout(STEP) {
+            panic!(
+                "the waiting dial didn't subscribe again ({e:?}): {:?}",
+                waiting.join()
+            );
+        }
+        assert!(
+            matches!(
+                state(&node, nid(other_key)),
+                Some(State::Initial | State::Attempted)
+            ),
+            "{:?}",
+            state(&node, nid(other_key))
+        );
+        gate.change(|state| {
+            state
+                .answers
+                .insert("other.test".to_owned(), vec![other_addr]);
+        });
+        let waited = waiting.join().unwrap();
+        assert_eq!(waited.answer, Some(ConnectAnswer::Connected), "{waited:?}");
+        assert_eq!(waited.result, Ok(()), "{waited:?}");
+        assert!(
+            matches!(state(&node, nid(other_key)), Some(State::Connected { .. })),
+            "{:?}",
+            state(&node, nid(other_key))
+        );
+
+        drop(release);
+        let _ = in_flight.join();
+        let _ = relayed.join();
+        node.shutdown().expect("the node stops");
+        for peer in [relay, seed, other] {
+            peer.shutdown().expect("a peer stops");
+        }
+        for home in [node_home, relay_home, seed_home, other_home] {
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    // libradicle #52: a subscription that ends is no answer while the node
+    // runs, but one that ends with the node is the dial's end. A dial still
+    // connecting as the node stops fails as soon as the node's events end,
+    // not at its deadline, and isn't connected.
+    fn a_dial_still_connecting_as_the_node_stops_fails_with_it() {
+        let node_home = home("stops", false);
+        let gate = Arc::new(Gate::default());
+        let release = Release(gate.clone());
+        let mut node = start(&node_home, 14, vec![], Some(gate.clone()));
+
+        let dialled = dial(
+            &node,
+            candidate(nid(68), "held.test:8776"),
+            STEP,
+            || {},
+            || {},
+        );
+        gate.wait("the lookup", |state| {
+            state.asked.iter().any(|name| name == "held.test")
+        });
+        let stopped = node.shutdown_within(Duration::from_secs(3));
+        assert_eq!(stopped.thread, crate::ThreadEnd::Stopped, "{stopped:?}");
+        let dialled = dialled.join().unwrap();
+        assert!(dialled.result.is_err(), "{dialled:?}");
+        assert!(dialled.took < STEP / 2, "{dialled:?}");
+
+        drop(release);
+        drop(node);
+        let _ = std::fs::remove_dir_all(node_home);
     }
 }

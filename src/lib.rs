@@ -634,6 +634,21 @@ pub const MAX_TREE_DEPTH: usize = 4096;
 /// a seed whose session the node opened after the pass looked at its
 /// sessions. That answer is taken only once the session is connected; until
 /// then, the dial in flight is waited for, and its failure is this dial's.
+///
+/// **A subscription that ends is no answer** (libradicle #52). heartwood's
+/// emitter drops a subscriber whose channel is full (8,192 events) without a
+/// word, and a fresh node's first gossip burst fills one that isn't read for
+/// a while: each inventory announcement emits an event per repository new to
+/// the routing table, up to 2,973. `connect` reads its own only once the
+/// reactor has answered its look at the sessions, which waits out the turn
+/// the burst is handled in. It then answers
+/// [`ChannelDisconnected`](radicle_node::runtime::handle::Error::ChannelDisconnected),
+/// "command channel is not connected", while the node runs and the dial goes
+/// on; and this dial's own subscription can end the same way. Either is taken
+/// as no answer: the session's state answers instead, and is waited for on a
+/// new subscription within what is left of `timeout`. The dial counts as
+/// connected only once the state says so. A node that has stopped can't be
+/// asked its sessions, and that fails the dial.
 fn dial_seed(
     handle: &mut NodeHandle,
     candidate: &seeds::Candidate,
@@ -641,16 +656,25 @@ fn dial_seed(
 ) -> Result<(), String> {
     use radicle::node::events::Event;
     use radicle::node::State;
+    use radicle_node::runtime::handle::Error as HandleError;
 
+    #[cfg(test)]
+    seams::dialing();
     let deadline = Instant::now().checked_add(timeout);
     let nid = candidate.nid();
     let opts = ConnectOptions {
         persistent: true,
         timeout,
     };
-    match handle.connect(nid, candidate.address.addr.clone(), opts) {
+    let answer = handle.connect(nid, candidate.address.addr.clone(), opts);
+    #[cfg(test)]
+    seams::connect_answered(&answer);
+    match answer {
         Ok(ConnectResult::Connected) => {}
         Ok(ConnectResult::Disconnected { reason }) => return Err(reason),
+        // Its subscription ended before the dial's outcome came: dropped as
+        // full, or ended with the node. The session's state says, below.
+        Err(HandleError::ChannelDisconnected) => {}
         Err(err) => return Err(err.to_string()),
     }
     let mut events = None;
@@ -674,6 +698,8 @@ fn dial_seed(
         // the feed.
         let Some(feed) = &events else {
             events = Some(handle.events());
+            #[cfg(test)]
+            seams::subscribed();
             continue;
         };
         let remaining = deadline.map_or(Duration::MAX, |deadline| {
@@ -699,9 +725,10 @@ fn dial_seed(
                     "its session was still connecting after {timeout:?}"
                 ))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("the node's events ended".to_owned())
-            }
+            // Dropped as full, as `connect`'s can be, or ended with the node:
+            // the state is looked at again, and subscribed to again while it
+            // is connecting.
+            Err(mpsc::RecvTimeoutError::Disconnected) => events = None,
         }
     }
 }
