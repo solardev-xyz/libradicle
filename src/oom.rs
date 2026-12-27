@@ -64,7 +64,7 @@ fn fail_stop(message: &'static [u8]) -> ! {
 // libgit2 -------------------------------------------------------------------
 
 /// libgit2's `git_allocator`, which libgit2-sys doesn't declare, as libgit2
-/// 1.9.6 (libgit2-sys 0.18.7+1.9.6, which Cargo.toml pins) defines it in
+/// 1.9.8 (libgit2-sys 0.18.9+1.9.8, which Cargo.toml pins) defines it in
 /// `include/git2/sys/alloc.h`, lines 34 to 50: three members, in this order,
 /// and no others:
 ///
@@ -74,8 +74,9 @@ fn fail_stop(message: &'static [u8]) -> ! {
 ///
 /// `GIT_CALLBACK(name)` is `(*name)`, or `(__cdecl *name)` under MSVC
 /// (`include/git2/common.h`, lines 51 to 55): `extern "C"` in both cases.
-/// [`libgit2_version`] refuses at run time any libgit2 but 1.9.6, the one
-/// this was checked against.
+/// [`libgit2_version`] refuses at run time any libgit2 but 1.9.8, the one
+/// this was checked against (`alloc.h` and `common.h` are unchanged since
+/// 1.9.6).
 ///
 /// `GIT_OPT_SET_ALLOCATOR` copies the struct (`git_allocator_setup`,
 /// `src/util/alloc.c`), so it needn't outlive the call.
@@ -96,19 +97,20 @@ struct GitAllocator {
 /// `GIT_OPT_GET_MWINDOW_SIZE`.
 const _: () = assert!(libgit2_sys::GIT_OPT_SET_ALLOCATOR as i64 == 23);
 
-/// Refuses any libgit2 but 1.9.6, whose `git_allocator` [`GitAllocator`]
-/// was checked against. libgit2-sys 0.18.7 vendors 1.9.6, but can link a
-/// system libgit2 from 1.9.6 up to 1.10.0, whose layout no one has checked:
-/// a mismatch would have libgit2 call through a wrong table.
+/// Refuses any libgit2 but 1.9.8, whose `git_allocator` [`GitAllocator`]
+/// was checked against. libgit2-sys 0.18.9 vendors 1.9.8, but can link a
+/// system libgit2 from 1.9.7 up to 1.10.0 (its build script's probe), whose
+/// layout no one has checked: a mismatch would have libgit2 call through a
+/// wrong table.
 fn libgit2_version() -> Result<(), String> {
     checked_version(git2::Version::get().libgit2_version())
 }
 
 fn checked_version(version: (u32, u32, u32)) -> Result<(), String> {
     match version {
-        (1, 9, 6) => Ok(()),
+        (1, 9, 8) => Ok(()),
         (major, minor, rev) => Err(format!(
-            "libgit2 {major}.{minor}.{rev} is linked, and its allocator's layout is checked for 1.9.6 only"
+            "libgit2 {major}.{minor}.{rev} is linked, and its allocator's layout is checked for 1.9.8 only"
         )),
     }
 }
@@ -511,16 +513,18 @@ mod tests {
     }
 
     #[test]
-    fn only_libgit2_1_9_6_is_accepted() {
+    fn only_libgit2_1_9_8_is_accepted() {
         assert!(super::libgit2_version().is_ok(), "the vendored libgit2");
-        assert!(super::checked_version((1, 9, 6)).is_ok());
+        assert!(super::checked_version((1, 9, 8)).is_ok());
         for other in [
-            (1, 9, 5),
+            (1, 9, 6),
             (1, 9, 7),
+            (1, 9, 9),
             (1, 9, 0),
-            (1, 10, 6),
-            (1, 8, 6),
-            (2, 9, 6),
+            (1, 10, 8),
+            (1, 8, 8),
+            (2, 0, 0),
+            (2, 9, 8),
         ] {
             assert!(super::checked_version(other).is_err(), "{other:?}");
         }

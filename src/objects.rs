@@ -9,10 +9,10 @@
 //! [`commit_held`], [`raw_held`]) to a [`Meter`] of what the read has loaded
 //! so far, and only then loads it. [`Walk`] is commit history on top of it.
 //!
-//! **What libgit2 holds** (1.9.6, as libgit2-sys 0.18.7 vendors it, built
+//! **What libgit2 holds** (1.9.8, as libgit2-sys 0.18.9 vendors it, built
 //! for SHA-1 object IDs as heartwood builds it): a loaded object's bytes, in
 //! a buffer one byte longer, and, once a tree or commit is parsed, what the
-//! parse allocates from them. Each figure below is an upper bound, from the
+//! parse allocates from them, including what it frees before it returns. Each figure below is an upper bound, from the
 //! object's header size alone, of the bytes libgit2 asks its allocator for
 //! while it loads and parses the object and while the object lives: its
 //! structs included, the allocator's own rounding not, as for every figure
@@ -54,6 +54,10 @@ const _: () = assert!(std::mem::size_of::<git2::Oid>() == 20);
 /// The entries libgit2's tree parse allocates for first.
 const TREE_ENTRIES_FIRST: u64 = 16;
 
+/// A slot of the set of names a tree's parse checks for duplicates: a
+/// pointer to a name in the tree's bytes.
+const TREE_NAME_SLOT: u64 = 8;
+
 /// A commit's header line naming a parent, `parent <40 hex>\n`.
 const PARENT_LINE: u64 = 48;
 
@@ -70,15 +74,19 @@ pub const fn raw_held(size: u64) -> u64 {
     size.saturating_add(1 + OBJECT_FIXED)
 }
 
-/// What libgit2 holds of a tree of `size` bytes, by its header, once it is
-/// loaded and parsed, at most: the tree's bytes, which the parsed tree
-/// keeps ([`raw_held`]), and its array of parsed entries, 32 bytes each
-/// (`git_tree_entry`). A tree of the shortest entries, 24 bytes each, has
-/// the most of them. The array starts at 16 entries and grows by half each
-/// time it is full (libgit2's `git_array_alloc`): while it grows, the
-/// array it leaves and the one it moves to are both held. So this is the
-/// tree's bytes, and both of those arrays for the most entries the tree can
-/// have: at most about 4.4 times its size.
+/// What libgit2 holds of a tree of `size` bytes, by its header, while it is
+/// loaded and parsed and once it is, at most:
+/// - the tree's bytes, which the parsed tree keeps ([`raw_held`]);
+/// - its array of parsed entries, 32 bytes each (`git_tree_entry`). The
+///   array starts at 16 entries and grows by half each time it is full
+///   (libgit2's `git_array_alloc`): while it grows, the array it leaves and
+///   the one it moves to are both held;
+/// - while the parse runs, the set of names it has read, to refuse a tree
+///   that names an entry twice ([`tree_names_held`]).
+///
+/// A tree of the shortest entries, 24 bytes each, has the most of them, so
+/// each figure is taken for that many: at most about 5.7 times the tree's
+/// size.
 pub const fn tree_held(size: u64) -> u64 {
     let entries = size / TREE_ENTRY_SHORTEST;
     let (mut before, mut capacity) = (0u64, TREE_ENTRIES_FIRST);
@@ -86,7 +94,47 @@ pub const fn tree_held(size: u64) -> u64 {
         before = capacity;
         capacity = capacity.saturating_mul(3) / 2;
     }
-    raw_held(size).saturating_add(TREE_ENTRY_PARSED.saturating_mul(before + capacity))
+    raw_held(size)
+        .saturating_add(TREE_ENTRY_PARSED.saturating_mul(before + capacity))
+        .saturating_add(tree_names_held(entries))
+}
+
+/// What a tree's parse holds at most to refuse a tree that names an entry
+/// twice, for a tree of `entries` entries: libgit2 1.9.8's
+/// `git_tree__parse_raw` adds each name to a set (`git_hashset_str`,
+/// `src/util/hashmap.h`) while strict object validation is on, its default,
+/// and frees the set before it returns. The set keeps a pointer to each
+/// name in the tree's bytes, 8 bytes a slot, and two bits of flags for each
+/// slot, in 32-bit words, one word at least. It takes 4 slots at its first
+/// name and doubles each time a name would find it 77% full (`slots * 0.77
+/// + 0.5`, rounded down); while it doubles, its old and new slots and both
+/// arrays of flags are held. So this is both, for the slots its last name
+/// fits in: at most about 1.4 times the bytes of a tree of the shortest
+/// entries. With strict object validation off there is no set, and this
+/// overcounts.
+const fn tree_names_held(entries: u64) -> u64 {
+    if entries == 0 {
+        return 0;
+    }
+    let mut slots = 4u64;
+    // libgit2 counts slots in a `uint32_t`, so a set never has more than
+    // 2^31 of them, and the loop stops there. Within that range, `(slots *
+    // 77 + 50) / 100` is libgit2's `slots * 0.77 + 0.5` rounded down: the
+    // two agree for every power of two from 4 to 2^32. (Past it they
+    // don't: the double first rounds otherwise at 2^50.)
+    while slots < (1 << 31) && (slots * 77 + 50) / 100 < entries {
+        slots *= 2;
+    }
+    TREE_NAME_SLOT
+        .saturating_mul(slots + slots / 2)
+        .saturating_add(name_flags(slots))
+        .saturating_add(name_flags(slots / 2))
+}
+
+/// The bytes of the flags of a set of `slots` names: two bits a slot, in
+/// 32-bit words, one word at least (`GIT_HASHMAP_FLAGSIZE`).
+const fn name_flags(slots: u64) -> u64 {
+    4 * if slots < 16 { 1 } else { slots >> 4 }
 }
 
 /// What libgit2 holds of a commit of `size` bytes, by its header, while it
