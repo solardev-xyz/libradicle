@@ -117,11 +117,12 @@ const fn tree_names_held(entries: u64) -> u64 {
         return 0;
     }
     let mut slots = 4u64;
-    // `slots * 77 / 100 + 0.5`, rounded down, as libgit2 rounds `slots *
-    // 0.77 + 0.5`: for 4 slots or more, a power of two, the two never
-    // differ. Past 2^57 slots, which libgit2's 32-bit count never reaches,
-    // the loop stops rather than overflow.
-    while slots < (1 << 57) && (slots * 77 + 50) / 100 < entries {
+    // libgit2 counts slots in a `uint32_t`, so a set never has more than
+    // 2^31 of them, and the loop stops there. Within that range, `(slots *
+    // 77 + 50) / 100` is libgit2's `slots * 0.77 + 0.5` rounded down: the
+    // two agree for every power of two from 4 to 2^32. (Past it they
+    // don't: the double first rounds otherwise at 2^50.)
+    while slots < (1 << 31) && (slots * 77 + 50) / 100 < entries {
         slots *= 2;
     }
     TREE_NAME_SLOT

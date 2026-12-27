@@ -99,8 +99,9 @@ const _: () = assert!(libgit2_sys::GIT_OPT_SET_ALLOCATOR as i64 == 23);
 
 /// Refuses any libgit2 but 1.9.8, whose `git_allocator` [`GitAllocator`]
 /// was checked against. libgit2-sys 0.18.9 vendors 1.9.8, but can link a
-/// system libgit2 from 1.9.8 up to 1.10.0, whose layout no one has checked:
-/// a mismatch would have libgit2 call through a wrong table.
+/// system libgit2 from 1.9.7 up to 1.10.0 (its build script's probe), whose
+/// layout no one has checked: a mismatch would have libgit2 call through a
+/// wrong table.
 fn libgit2_version() -> Result<(), String> {
     checked_version(git2::Version::get().libgit2_version())
 }

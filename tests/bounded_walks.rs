@@ -759,6 +759,26 @@ fn libgit2_names(items: u64) -> u64 {
     peak
 }
 
+/// The name set's growth boundary, as libgit2 1.9.8 grows the set: 131,072
+/// slots hold 100,925 names (`131072 * 0.77 + 0.5`, rounded down), and the
+/// next name doubles the set. A tree of that many 24-byte entries, and of
+/// one more, is charged its bytes, its entry arrays and that set at its
+/// peak, within its structs' 256 bytes: so the charge's set grows at
+/// libgit2's boundary, not a slot early or late.
+#[test]
+fn a_trees_name_set_is_charged_at_libgit2s_growth_boundary() {
+    assert!(libgit2_names(100_926) > libgit2_names(100_925) * 3 / 2);
+    for entries in [100_925, 100_926] {
+        let size = 24 * entries;
+        let model = size + 1 + libgit2_array(16, 32, entries).1 + libgit2_names(entries);
+        let charged = libradicle::tree_held(size);
+        assert!(
+            (model..=model + 256).contains(&charged),
+            "{entries} entries: {charged} isn't within 256 bytes above {model}"
+        );
+    }
+}
+
 /// The `n`th of the shortest names a tree can hold, none of them twice:
 /// the 255 names of one byte (any but NUL), then the names of two, and so
 /// on.
@@ -857,10 +877,14 @@ fn trees_and_commits_are_charged_what_libgit2_holds_of_them() {
     let parsed = tree_size + 1 + parse(entries);
     let tree_charged = libradicle::tree_held(tree_size);
     assert!(tree_charged >= parsed, "{tree_charged} < {parsed}");
+    // The bound's own case, as many 24-byte entries as the size holds
+    // (105,602 here, past the 100,925 names 131,072 slots hold, where the
+    // tree's 100,000 aren't): the charge is that, within its structs' 256
+    // bytes, neither short of it nor loose.
     let shortest = tree_size + 1 + parse(tree_size / 24);
     assert!(
-        tree_charged <= shortest + 256,
-        "{tree_charged} is loose for {shortest}"
+        (shortest..=shortest + 256).contains(&tree_charged),
+        "{tree_charged} isn't within 256 bytes above {shortest}"
     );
 
     // The commit: its bytes, its header's copy and its message's, each with
