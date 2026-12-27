@@ -81,6 +81,26 @@ ignore = [
     # it. Only the radicle-node binary installs that logger; libradicle links
     # the library and never does. Dropping chrono is a heartwood change.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no vulnerability: chrono comes in only through heartwood's radicle-log (radicle-node), for log-line timestamps of a logger libradicle never installs" },
+    # git2 0.21.0, libradicle's own and heartwood's (radicle, radicle-cob,
+    # radicle-core, radicle-git-metadata, radicle-node, radicle-oid,
+    # radicle-surf): `DiffBinaryFile::data()` passes a null pointer to
+    # `slice::from_raw_parts` when a binary diff carries no data. Only 0.22.0
+    # fixes it, on libgit2-sys 0.19 (libgit2 2.0). Nothing here calls it.
+    # Through git2's safe API, a `DiffBinaryFile` comes only from a
+    # `DiffBinary` (`old_file`, `new_file`), and a `DiffBinary` only for the
+    # binary callback of `Diff::foreach` or `Repository::diff_blobs`; git2
+    # itself calls `data()` only in its tests. No code here passes that
+    # callback: radicle-surf's `TryFrom<git2::Diff> for Diff`
+    # (src/diff/git.rs) calls `foreach` with a file callback alone, and gives
+    # a binary file `DiffContent::Binary`, with no content, from its delta's
+    # `is_binary()`; libradicle's `Embedded::diff_fits` (src/lib.rs), its
+    # bounded read's charge for a diff, passes `None` for it; nothing calls
+    # `diff_blobs`; and the bindings use git2 only in uniffi's tests, to
+    # init a repository and commit. A bump of heartwood's pin checks this
+    # again. Remove this entry when git2 0.21.0 leaves the lock, with
+    # heartwood on git2 0.22. freedom-core's freedom-radicled carries the
+    # same (solardev-xyz/freedom-core#703).
+    { id = "RUSTSEC-2026-0706", reason = "DiffBinaryFile::data() is never called: git2 hands a DiffBinary only to the binary callback of Diff::foreach or Repository::diff_blobs, and radicle-surf's and libradicle's foreach calls pass none, and nothing calls diff_blobs" },
 ]
 
 # This section is considered when running `cargo deny check licenses`
