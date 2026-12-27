@@ -737,16 +737,58 @@ fn libgit2_array(first: u64, item: u64, items: u64) -> (u64, u64) {
     (item * capacity, item * (before + capacity))
 }
 
+/// The most libgit2 1.9.8's tree parse holds of its set of names
+/// (`git_hashset_str`, `src/util/hashmap.h`) while it adds `items` names, as
+/// libgit2 grows the set: 8 bytes a slot and two bits of flags each, in
+/// 32-bit words of which there is one at least. A name that finds the set
+/// at `slots * 0.77 + 0.5` names, rounded down, first moves it to twice the
+/// slots, 4 at least; while it moves, the old and new slots and both arrays
+/// of flags are held.
+fn libgit2_names(items: u64) -> u64 {
+    let flags = |slots: u64| 4 * if slots < 16 { 1 } else { slots >> 4 };
+    let (mut slots, mut upper, mut peak) = (0u64, 0u64, 0u64);
+    for size in 0..items {
+        if size >= upper {
+            let old = slots;
+            slots = (slots + 1).next_power_of_two().max(4);
+            upper = (slots as f64 * 0.77 + 0.5) as u64;
+            let old_held = if old == 0 { 0 } else { 8 * old + flags(old) };
+            peak = peak.max(old_held + 8 * slots + flags(slots));
+        }
+    }
+    peak
+}
+
+/// The `n`th of the shortest names a tree can hold, none of them twice:
+/// the 255 names of one byte (any but NUL), then the names of two, and so
+/// on.
+fn shortest_name(mut n: u64) -> Vec<u8> {
+    let (mut len, mut count) = (1, 255u64);
+    while n >= count {
+        n -= count;
+        len += 1;
+        count *= 255;
+    }
+    let mut name = vec![0u8; len];
+    for byte in name.iter_mut().rev() {
+        *byte = (n % 255) as u8 + 1;
+        n /= 255;
+    }
+    name
+}
+
 /// Review of freedom-core #277, round 2: what libgit2 holds of a parsed
 /// tree and commit.
-/// - **A tree of 100,000 of the shortest entries libgit2 parses**, 24 bytes
-///   each (a mode of one digit, a name of one byte, its NUL and an ID): it
-///   keeps the tree's bytes, in a buffer one byte longer, and a 32-byte
-///   entry for each, in an array that starts at 16 and grows by half. Its
-///   charge, from its header's size, is at least that, the two arrays held
-///   while the last growth copies included, for the entries libgit2 itself
-///   counts, and within its structs' 256 bytes of it: the shortest entries
-///   are the bound's own case.
+/// - **A tree of 100,000 of the shortest entries libgit2 parses**, no name
+///   twice, which libgit2 1.9.8 refuses: 24 to 26 bytes each (a mode of one
+///   digit, a name of one to three bytes, its NUL and an ID). It keeps the
+///   tree's bytes, in a buffer one byte longer, and a 32-byte entry for
+///   each, in an array that starts at 16 and grows by half, and while it
+///   parses it holds a set of the names it has read. Its charge, from its
+///   header's size, is at least that, the two arrays held while the last
+///   growth copies included and the set at its largest, for the entries
+///   libgit2 itself counts. And it is within its structs' 256 bytes of the
+///   same for a tree of that size of 24-byte entries, the bound's own case.
 /// - **A commit of 20,000 `parent` lines and a 1 MiB message:** libgit2
 ///   holds its bytes while it parses them, a copy of its header and one of
 ///   its message, its parents' IDs (20 bytes each, in an array that grows
@@ -781,13 +823,19 @@ fn trees_and_commits_are_charged_what_libgit2_holds_of_them() {
     let git = git2::Repository::init_bare(&dir).unwrap();
     let odb = git.odb().unwrap();
     let mut bytes = Vec::new();
-    for _ in 0..ENTRIES {
-        bytes.extend_from_slice(b"0 a\0");
+    for n in 0..ENTRIES {
+        bytes.extend_from_slice(b"0 ");
+        bytes.extend_from_slice(&shortest_name(n));
+        bytes.push(0);
         bytes.extend_from_slice(&[7; 20]);
     }
     let tree = odb.write(git2::ObjectType::Tree, &bytes).unwrap();
     let tree_size = bytes.len() as u64;
-    assert_eq!(tree_size, 24 * ENTRIES);
+    // 255 names of one byte, 255 * 255 of two, and the rest of three.
+    assert_eq!(
+        tree_size,
+        24 * 255 + 25 * 255 * 255 + 26 * (ENTRIES - 255 - 255 * 255)
+    );
     let mut text = format!("tree {tree}\n");
     for _ in 0..PARENTS {
         text.push_str(&format!("parent {}\n", "7".repeat(40)));
@@ -805,13 +853,14 @@ fn trees_and_commits_are_charged_what_libgit2_holds_of_them() {
     // The tree, as libgit2 counts its entries.
     let entries = git.find_tree(tree).unwrap().len() as u64;
     assert_eq!(entries, ENTRIES);
-    let (_, entries_peak) = libgit2_array(16, 32, entries);
-    let parsed = tree_size + 1 + entries_peak;
+    let parse = |entries| libgit2_array(16, 32, entries).1 + libgit2_names(entries);
+    let parsed = tree_size + 1 + parse(entries);
     let tree_charged = libradicle::tree_held(tree_size);
     assert!(tree_charged >= parsed, "{tree_charged} < {parsed}");
+    let shortest = tree_size + 1 + parse(tree_size / 24);
     assert!(
-        tree_charged <= parsed + 256,
-        "{tree_charged} is loose for {parsed}"
+        tree_charged <= shortest + 256,
+        "{tree_charged} is loose for {shortest}"
     );
 
     // The commit: its bytes, its header's copy and its message's, each with

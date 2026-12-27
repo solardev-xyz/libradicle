@@ -3742,7 +3742,7 @@ pub unsafe fn isolate_git_config() -> Result<GitConfigIsolated, Error> {
 /// `GIT_EOWNER` ("not owned by current user", [`git2::ErrorCode::Owner`]).
 /// It guards a process that opens a path someone else could have made: a
 /// working copy, or a directory above one, that another account planted,
-/// whose configuration would then apply to the process. libgit2 1.9.6
+/// whose configuration would then apply to the process. libgit2 1.9.8
 /// accepts an owner that is:
 ///
 /// - **on Unix,** the effective user; or, for a process running as root,
@@ -3808,7 +3808,7 @@ pub enum OwnerValidation {
 /// [`isolate_git_config`]. [`Error::is_out_of_memory`] is the backstop for an
 /// out-of-memory error that neither hook sees.
 ///
-/// Nothing is half done: it first checks that libgit2 is 1.9.6, whose
+/// Nothing is half done: it first checks that libgit2 is 1.9.8, whose
 /// allocator's layout libradicle declares, and reads SQLite's default
 /// methods, which SQLite refuses once it is initialized. If either fails, it
 /// changes nothing and returns [`Error::ProcessInit`]. Then it installs both
